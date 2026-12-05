@@ -21,12 +21,12 @@ async function api(method, path, body) {
   const res = await fetch(path, opts);
   if (res.status === 401 && path !== "/api/login") {
     showLogin();
-    throw new ApiError(401, "Session expirée");
+    throw new ApiError(401, t("Session expired"));
   }
   if (!res.ok) {
     let msg = res.statusText;
     try { msg = (await res.json()).error || msg; } catch { /* not JSON */ }
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, tError(msg));
   }
   if (res.status === 204) return null;
   const type = res.headers.get("content-type") || "";
@@ -42,27 +42,27 @@ function toast(msg, error = false) {
 }
 
 function bytes(n) {
-  if (!n) return "0 o";
-  const u = ["o", "Ko", "Mo", "Go", "To"];
+  const u = LANG === "fr" ? ["o", "Ko", "Mo", "Go", "To"] : ["B", "KB", "MB", "GB", "TB"];
+  if (!n) return `0 ${u[0]}`;
   const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), u.length - 1);
   return (n / 1024 ** i).toFixed(i ? 1 : 0) + " " + u[i];
 }
 
 function ago(ts) {
-  if (!ts) return "jamais";
+  if (!ts) return t("never");
   const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
-  if (s < 60) return `il y a ${s} s`;
-  if (s < 3600) return `il y a ${Math.floor(s / 60)} min`;
-  if (s < 86400) return `il y a ${Math.floor(s / 3600)} h`;
-  return `il y a ${Math.floor(s / 86400)} j`;
+  if (s < 60) return t("{n} s ago", { n: s });
+  if (s < 3600) return t("{n} min ago", { n: Math.floor(s / 60) });
+  if (s < 86400) return t("{n} h ago", { n: Math.floor(s / 3600) });
+  return t("{n} d ago", { n: Math.floor(s / 86400) });
 }
 
 async function copy(text) {
   try {
     await navigator.clipboard.writeText(text);
-    toast("Copié dans le presse-papiers");
+    toast(t("Copied to the clipboard"));
   } catch {
-    toast("Copie impossible (contexte non sécurisé ?)", true);
+    toast(t("Cannot copy (insecure context?)"), true);
   }
 }
 
@@ -157,7 +157,7 @@ $("#totp-form").addEventListener("submit", async (e) => {
     f.code.value = "";
     if (err.status === 401 && /expired|expir/i.test(err.message)) {
       showLoginStep("password");
-      $("#login-error").textContent = "Session de connexion expirée : saisissez à nouveau votre mot de passe.";
+      $("#login-error").textContent = t("Sign-in expired: enter your password again.");
     } else {
       f.code.focus();
     }
@@ -190,7 +190,7 @@ function route() {
   VIEWS.forEach((v) => $(`#view-${v}`).classList.toggle("hidden", v !== view));
   $$(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
   const link = $(`.sidebar nav a[data-view="${view}"]`);
-  $("#page-title").textContent = link ? link.textContent.trim() : view === "account" ? "Mon compte" : "Cursus";
+  $("#page-title").textContent = link ? link.textContent.trim() : view === "account" ? t("My account") : "Cursus";
   if (view === "settings") fillSettings();
   if (view === "users") loadUsers();
   if (view === "interfaces") renderIfaces();
@@ -207,11 +207,11 @@ async function loadUsers() {
       .map((u) => {
         const n = esc(u.username);
         const actions = u.you
-          ? `<span class="muted">Changez votre mot de passe dans « Compte »</span>`
-          : `<button class="btn btn-ghost btn-sm" data-action="reset-user-totp" data-name="${n}">Réinitialiser la 2FA</button>
-             <button class="btn btn-danger btn-sm" data-action="delete-user" data-name="${n}">Supprimer</button>`;
+          ? `<span class="muted">${esc(t("Change your password in “Account”"))}</span>`
+          : `<button class="btn btn-ghost btn-sm" data-action="reset-user-totp" data-name="${n}">${esc(t("Reset 2FA"))}</button>
+             <button class="btn btn-danger btn-sm" data-action="delete-user" data-name="${n}">${esc(t("Delete"))}</button>`;
         return `<tr>
-          <td><div class="client-name"><span class="dot on"></span>${n}${u.you ? ` <span class="badge full">vous</span>` : ""}</div></td>
+          <td><div class="client-name"><span class="dot on"></span>${n}${u.you ? ` <span class="badge full">${esc(t("you"))}</span>` : ""}</div></td>
           <td>${u.created_at ? ago(u.created_at) : "–"}</td>
           <td class="right">${actions}</td></tr>`;
       })
@@ -243,7 +243,7 @@ $("#user-form").addEventListener("submit", async (e) => {
   const f = e.target;
   $("#user-error").textContent = "";
   if (f.password.value !== f.confirm.value) {
-    $("#user-error").textContent = "Les mots de passe ne correspondent pas.";
+    $("#user-error").textContent = t("The passwords do not match.");
     return;
   }
   setBusy(f, true);
@@ -254,8 +254,8 @@ $("#user-form").addEventListener("submit", async (e) => {
       code: f.code.value.trim(),
     });
     $("#user-dialog").close();
-    toast(`Utilisateur ${enrollment.username} créé`);
-    showEnrollment(enrollment, `Nouvel utilisateur : ${enrollment.username}`);
+    toast(t("User {name} created", { name: enrollment.username }));
+    showEnrollment(enrollment, t("New user: {name}", { name: enrollment.username }));
     loadUsers();
   } catch (err) {
     $("#user-error").textContent = err.message;
@@ -294,17 +294,17 @@ function withCode(title, text, okLabel, action) {
 function userAction(action, name) {
   const path = `/api/users/${encodeURIComponent(name)}`;
   if (action === "delete-user") {
-    withCode("Supprimer cet utilisateur ?", `${name} ne pourra plus se connecter et ses sessions sont fermées immédiatement.`, "Supprimer",
+    withCode(t("Delete this user?"), t("{name} will no longer be able to sign in and their sessions are closed right away.", { name }), t("Delete"),
       async (code) => {
         await api("DELETE", path, { code });
-        toast(`${name} supprimé`);
+        toast(t("{name} deleted", { name }));
         loadUsers();
       });
   } else if (action === "reset-user-totp") {
-    withCode("Réinitialiser la double authentification ?", `L'ancien code de ${name} cessera de fonctionner. Un nouveau QR code sera affiché.`, "Réinitialiser",
+    withCode(t("Reset two-factor authentication?"), t("The current code of {name} will stop working. A new QR code will be shown.", { name }), t("Reset"),
       async (code) => {
         const enrollment = await api("POST", `${path}/totp`, { code });
-        showEnrollment(enrollment, `Nouvelle 2FA : ${name}`);
+        showEnrollment(enrollment, t("New 2FA: {name}", { name }));
       });
   }
 }
@@ -339,48 +339,48 @@ function renderDashboard() {
   const ifs = s.interfaces || [s];
   if (ifs.length > 1) {
     const up = ifs.filter((i) => i.up).length;
-    $("#st-iface").innerHTML = `${ifs.length} interfaces <span class="badge ${up === ifs.length ? "full" : "disabled"}">${up} active${up > 1 ? "s" : ""}</span>`;
+    $("#st-iface").innerHTML = `${ifs.length} interfaces <span class="badge ${up === ifs.length ? "full" : "disabled"}">${esc(t("{n} up", { n: up }))}</span>`;
   } else {
-    $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "full" : "disabled"}">${s.up ? "actif" : "inactif"}</span>`;
+    $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "full" : "disabled"}">${esc(t(s.up ? "up" : "down"))}</span>`;
   }
-  $("#st-mode").textContent = s.nat ? "NAT" : "Routé";
+  $("#st-mode").textContent = s.nat ? "NAT" : t("Routed");
   $("#st-endpoint").textContent = `${s.endpoint}:${s.listen_port}`;
   $("#st-cidr").textContent = s.vpn_cidr;
   $("#st-server-ip").textContent = s.ipv6 ? `${s.server_ip} · ${s.server_ip6}` : s.server_ip;
-  $("#st-ipv6").textContent = s.ipv6 ? `${s.vpn_cidr6} (${s.nat6 ? "NAT66" : "routé"})` : "désactivé";
-  $("#st-wan").textContent = s.wan_interface || "non détectée";
-  $("#st-lan").textContent = s.lan_ip || "non détectée";
-  $("#st-fw").textContent = s.firewall || (s.apply_enabled ? "–" : "non géré (mode démo)");
-  $("#st-fwd").textContent = s.forwarding ? "activé" : "désactivé";
+  $("#st-ipv6").textContent = s.ipv6 ? `${s.vpn_cidr6} (${s.nat6 ? "NAT66" : t("routed")})` : t("off");
+  $("#st-wan").textContent = s.wan_interface || t("not detected");
+  $("#st-lan").textContent = s.lan_ip || t("not detected");
+  $("#st-fw").textContent = s.firewall || (s.apply_enabled ? "–" : t("not managed (demo mode)"));
+  $("#st-fwd").textContent = t(s.forwarding ? "on" : "off");
   $("#st-pubkey").textContent = s.public_key;
 
-  const warnings = [...(s.warnings || [])];
-  if (!s.apply_enabled) warnings.push("Mode démo : la configuration réseau n'est pas appliquée (--no-apply).");
+  const warnings = (s.warnings || []).map(tError);
+  if (!s.apply_enabled) warnings.push(t("Demo mode: the network configuration is not applied (--no-apply)."));
   $("#replica-banner").classList.toggle("hidden", s.cluster_role !== "secondary");
   $("#st-warnings").innerHTML = warnings.map((w) => `<div class="callout warn">⚠ ${esc(w)}</div>`).join("");
 
+  const lan = `<span class="mono">${esc(s.lan_ip || "?")}</span>`;
+  const cidr = `<span class="mono">${esc(s.vpn_cidr)}</span>`;
   $("#routing-explain").innerHTML = s.nat
-    ? `<p>Mode <strong>NAT</strong> : les clients sortent avec l'IP du serveur
-         (<span class="mono">${esc(s.lan_ip || "?")}</span>). Vos règles de pare-feu ne peuvent pas distinguer les clients.</p>
-       <p class="muted spaced">Désactivez le NAT dans les paramètres pour conserver l'IP de chaque client.</p>`
-    : `<p>Mode <strong>routé</strong> : chaque client sort avec son IP VPN
-         (<span class="mono">${esc(s.vpn_cidr)}</span>). Vos règles pfSense peuvent cibler chaque client.</p>
+    ? `<p>${t("<strong>NAT</strong> mode: clients go out with the IP of the server ({lan}). Your firewall rules cannot tell clients apart.", { lan })}</p>
+       <p class="muted spaced">${esc(t("Turn NAT off in the settings to keep the IP of each client."))}</p>`
+    : `<p>${t("<strong>Routed</strong> mode: each client goes out with its VPN IP ({cidr}). Your pfSense rules can target each client.", { cidr })}</p>
        <div class="callout">
-         <div class="row"><span class="muted">Route${ifs.length > 1 ? "s" : ""} statique${ifs.length > 1 ? "s" : ""} à créer sur votre routeur</span>
-           <button class="btn btn-ghost btn-xs" data-action="copy" data-copy="${esc(ifs.map((i) => i.route_hint).join("\n"))}">Copier</button></div>
+         <div class="row"><span class="muted">${esc(t(ifs.length > 1 ? "Static routes to add on your router" : "Static route to add on your router"))}</span>
+           <button class="btn btn-ghost btn-xs" data-action="copy" data-copy="${esc(ifs.map((i) => i.route_hint).join("\n"))}">${esc(t("Copy"))}</button></div>
          <code>${ifs.map((i) => esc(i.route_hint)).join("<br>")}</code>
        </div>
        <ol class="steps">
-         <li>pfSense : <em>System › Routing › Gateways</em>, ajoutez une passerelle <span class="mono">${esc(s.lan_ip || "IP LAN du serveur")}</span>.</li>
-         <li><em>System › Routing › Static Routes</em> : réseau <span class="mono">${esc(s.vpn_cidr)}</span> via cette passerelle.</li>
-         <li>Pour l'accès Internet en tunnel complet, le NAT sortant automatique de pfSense couvre ce réseau.</li>
+         <li>${t("pfSense: <em>System › Routing › Gateways</em>, add a gateway {ip}.", { ip: `<span class="mono">${esc(s.lan_ip || t("LAN IP of the server"))}</span>` })}</li>
+         <li>${t("<em>System › Routing › Static Routes</em>: network {cidr} through that gateway.", { cidr })}</li>
+         <li>${esc(t("For Internet access in full tunnel, the automatic outbound NAT of pfSense covers this network."))}</li>
        </ol>`;
   if (s.ipv6) {
     $("#routing-explain").insertAdjacentHTML("beforeend", s.nat6
-      ? `<p class="muted spaced">IPv6 : NAT66, les clients sortent avec l'IPv6 du serveur.</p>`
+      ? `<p class="muted spaced">${esc(t("IPv6: NAT66, clients go out with the IPv6 of the server."))}</p>`
       : `<div class="callout">
-           <div class="row"><span class="muted">IPv6 routé : route à créer sur votre routeur</span>
-             <button class="btn btn-ghost btn-xs" data-action="copy" data-copy="${esc(s.route_hint6)}">Copier</button></div>
+           <div class="row"><span class="muted">${esc(t("Routed IPv6: route to add on your router"))}</span>
+             <button class="btn btn-ghost btn-xs" data-action="copy" data-copy="${esc(s.route_hint6)}">${esc(t("Copy"))}</button></div>
            <code>${esc(s.route_hint6)}</code>
          </div>`);
   }
@@ -388,7 +388,7 @@ function renderDashboard() {
 
 // --- Clients -------------------------------------------------------------------
 
-const dateFmt = (ts) => new Date(ts * 1000).toLocaleDateString("fr-FR");
+const dateFmt = (ts) => new Date(ts * 1000).toLocaleDateString(LOCALE);
 const toDateInput = (ts) => {
   if (!ts) return "";
   const d = new Date(ts * 1000);
@@ -407,19 +407,19 @@ function renderClients() {
       const dot = !p.enabled || p.expired ? "off" : p.online ? "on" : "";
       let mode;
       if (p.mode === "full") {
-        mode = `<span class="badge full">Complet</span>`;
-        if (p.exclude_private) mode += `<span class="sub">sans réseaux locaux</span>`;
+        mode = `<span class="badge full">${esc(t("Full"))}</span>`;
+        if (p.exclude_private) mode += `<span class="sub">${esc(t("without local networks"))}</span>`;
       } else {
-        mode = `<span class="badge split">Partiel${p.restrict ? " · imposé" : ""}</span><span class="sub mono">${esc(p.split_networks.join(", "))}</span>`;
+        mode = `<span class="badge split">${esc(t("Split"))}${p.restrict ? ` · ${esc(t("enforced"))}` : ""}</span><span class="sub mono">${esc(p.split_networks.join(", "))}</span>`;
       }
       const badges = [];
-      if (!p.enabled) badges.push(`<span class="badge disabled">désactivé</span>`);
-      if (p.expired) badges.push(`<span class="badge disabled">expiré</span>`);
-      else if (p.expires_at) badges.push(`<span class="badge">expire le ${dateFmt(p.expires_at)}</span>`);
+      if (!p.enabled) badges.push(`<span class="badge disabled">${esc(t("disabled"))}</span>`);
+      if (p.expired) badges.push(`<span class="badge disabled">${esc(t("expired"))}</span>`);
+      else if (p.expires_at) badges.push(`<span class="badge">${esc(t("expires {date}", { date: dateFmt(p.expires_at) }))}</span>`);
       if (p.routed_networks.length) badges.push(`<span class="badge site" title="${esc(p.routed_networks.join(", "))}">site</span>`);
-      if (!p.has_private_key) badges.push(`<span class="badge key">clé appareil</span>`);
+      if (!p.has_private_key) badges.push(`<span class="badge key">${esc(t("device key"))}</span>`);
       const n = esc(p.name);
-      const sub = [p.description ? esc(p.description) : "", p.endpoint ? esc(p.endpoint) : "aucune connexion"]
+      const sub = [p.description ? esc(p.description) : "", p.endpoint ? esc(p.endpoint) : esc(t("no connection"))]
         .filter(Boolean).join(" · ");
       return `<tr>
         <td><div class="client-name"><span class="dot ${dot}"></span><div>${n}<span class="badges">${badges.join("")}</span>
@@ -430,10 +430,10 @@ function renderClients() {
         <td><span class="sub">↓ ${bytes(p.rx_bytes)}</span><span class="sub">↑ ${bytes(p.tx_bytes)}</span></td>
         <td class="right">
           <button class="btn btn-ghost btn-sm" data-action="show-config" data-name="${n}">Config</button>
-          <button class="btn btn-ghost btn-sm" data-action="edit-client" data-name="${n}">Modifier</button>
-          <button class="btn btn-ghost btn-sm" data-action="toggle-client" data-name="${n}">${p.enabled ? "Désactiver" : "Activer"}</button>
-          <button class="btn btn-ghost btn-sm" data-action="rotate-client" data-name="${n}">Clés</button>
-          <button class="btn btn-danger btn-sm" data-action="delete-client" data-name="${n}">Révoquer</button>
+          <button class="btn btn-ghost btn-sm" data-action="edit-client" data-name="${n}">${esc(t("Edit"))}</button>
+          <button class="btn btn-ghost btn-sm" data-action="toggle-client" data-name="${n}">${esc(t(p.enabled ? "Disable" : "Enable"))}</button>
+          <button class="btn btn-ghost btn-sm" data-action="rotate-client" data-name="${n}">${esc(t("Keys"))}</button>
+          <button class="btn btn-danger btn-sm" data-action="delete-client" data-name="${n}">${esc(t("Revoke"))}</button>
         </td></tr>`;
     })
     .join("");
@@ -444,7 +444,7 @@ function renderPresetChips(selected = []) {
   const presets = ui.clientSettings?.split_presets || [];
   $("#preset-chips").innerHTML = presets.length
     ? presets.map((n) => `<label class="chip"><input type="checkbox" value="${esc(n)}" ${selected.includes(n) ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")
-    : `<span class="muted">Aucun réseau prédéfini (voir Paramètres).</span>`;
+    : `<span class="muted">${esc(t("No preset networks (see Settings)."))}</span>`;
 }
 
 /** Show the options that make sense for the selected tunnel mode. */
@@ -453,7 +453,7 @@ function updateSplitBox() {
   const split = f.mode.value === "split";
   const keepLocal = !split && f.exclude_private.checked;
   $("#split-box").classList.toggle("hidden", !split && !keepLocal);
-  $("#split-label").textContent = split ? "Réseaux joints via le VPN" : "Réseaux privés à joindre quand même via le VPN";
+  $("#split-label").textContent = t(split ? "Networks reached through the VPN" : "Private networks still reached through the VPN");
   $$(".full-only", f).forEach((el) => el.classList.toggle("hidden", split));
   $$(".split-only", f).forEach((el) => el.classList.toggle("hidden", !split));
 }
@@ -470,8 +470,8 @@ async function openClientDialog(peer) {
   f.reset();
   ui.editing = peer?.name || null;
   $("#client-error").textContent = "";
-  $("#client-dialog-title").textContent = peer ? `Modifier ${peer.name}` : "Nouveau client";
-  $("#client-submit").textContent = peer ? "Enregistrer" : "Créer";
+  $("#client-dialog-title").textContent = peer ? t("Edit {name}", { name: peer.name }) : t("New client");
+  $("#client-submit").textContent = t(peer ? "Save" : "Create");
   f.name.disabled = !!peer;
   $$(".edit-only", f).forEach((el) => el.classList.toggle("hidden", !peer));
   // Interface: chosen at creation, fixed afterwards.
@@ -517,8 +517,8 @@ async function openClientDialog(peer) {
     renderPresetChips(presets.slice(0, 1));
     adv.open = false;
   }
-  f.keepalive.placeholder = `serveur : ${ui.clientSettings?.keepalive ?? 25}`;
-  f.mtu.placeholder = `serveur : ${ui.clientSettings?.mtu ?? 1420}`;
+  f.keepalive.placeholder = t("server: {v}", { v: ui.clientSettings?.keepalive ?? 25 });
+  f.mtu.placeholder = t("server: {v}", { v: ui.clientSettings?.mtu ?? 1420 });
   f.endpoint.placeholder = ui.clientSettings?.endpoint || "";
   updateSplitBox();
   $("#client-dialog").showModal();
@@ -562,13 +562,13 @@ $("#client-form").addEventListener("submit", async (e) => {
       body.enabled = f.enabled.checked;
       await api("PATCH", `/api/peers/${encodeURIComponent(ui.editing)}`, body);
       $("#client-dialog").close();
-      toast("Client mis à jour");
+      toast(t("Client updated"));
     } else {
       body.name = f.name.value.trim();
       body.interface = f.interface.value;
       const p = await api("POST", "/api/peers", body);
       $("#client-dialog").close();
-      toast(`Client ${p.name} créé (${p.ip})`);
+      toast(t("Client {name} created ({ip})", { name: p.name, ip: p.ip }));
       showConfig(p.name);
     }
     refresh();
@@ -584,13 +584,13 @@ async function showConfig(name) {
   const peer = ui.peers.find((p) => p.name === name);
   // A client created right now may not be in ui.peers yet: assume a server-side key.
   const hasKey = peer ? peer.has_private_key : true;
-  $("#config-title").textContent = `Configuration de ${name}`;
+  $("#config-title").textContent = t("Configuration of {name}", { name });
   $("#config-qr-box").classList.toggle("hidden", !hasKey);
   $("#config-nokey").classList.toggle("hidden", hasKey);
   if (hasKey) $("#config-qr").src = `${base}/qr?t=${Date.now()}`;
   $("#config-download").href = `${base}/config`;
   $("#config-download").setAttribute("download", `${name}.conf`);
-  $("#config-text").textContent = "Chargement…";
+  $("#config-text").textContent = t("Loading…");
   $("#config-dialog").showModal();
   try {
     $("#config-text").textContent = await api("GET", `${base}/config`);
@@ -599,7 +599,7 @@ async function showConfig(name) {
   }
 }
 
-function confirmDialog(title, text, okLabel = "Confirmer") {
+function confirmDialog(title, text, okLabel = t("Confirm")) {
   return new Promise((resolve) => {
     const d = $("#confirm-dialog");
     $("#confirm-title").textContent = title;
@@ -619,16 +619,16 @@ async function peerAction(action, name) {
   try {
     if (action === "toggle-client") {
       await api("PATCH", path, { enabled: !p.enabled });
-      toast(p.enabled ? `${name} désactivé` : `${name} activé`);
+      toast(t(p.enabled ? "{name} disabled" : "{name} enabled", { name }));
     } else if (action === "rotate-client") {
-      if (!(await confirmDialog("Régénérer les clés ?", `L'ancienne configuration de ${name} cessera de fonctionner immédiatement. Il faudra réimporter la nouvelle.`, "Régénérer"))) return;
+      if (!(await confirmDialog(t("Generate new keys?"), t("The current configuration of {name} stops working right away. The new one has to be imported on the device.", { name }), t("Generate")))) return;
       await api("POST", `${path}/rotate`);
-      toast("Nouvelles clés générées");
+      toast(t("New keys generated"));
       showConfig(name);
     } else if (action === "delete-client") {
-      if (!(await confirmDialog("Révoquer ce client ?", `${name} perdra immédiatement l'accès au VPN et sa configuration sera supprimée.`, "Révoquer"))) return;
+      if (!(await confirmDialog(t("Revoke this client?"), t("{name} loses VPN access right away and its configuration is deleted.", { name }), t("Revoke")))) return;
       await api("DELETE", path);
-      toast(`${name} révoqué`);
+      toast(t("{name} revoked", { name }));
     }
     refresh();
   } catch (err) {
@@ -729,9 +729,9 @@ $("#settings-form").addEventListener("submit", async (e) => {
     ui.settings = await api("PUT", `/api/settings?interface=${encodeURIComponent(ui.settingsIface || "")}`, body);
     settingsCache[ui.settingsIface] = ui.settings;
     fillSettings();
-    toast(portChanged || body.endpoint !== ui.status?.endpoint
-      ? "Paramètres appliqués. Pensez à redistribuer les configurations clients."
-      : "Paramètres appliqués");
+    toast(t(portChanged || body.endpoint !== ui.status?.endpoint
+      ? "Settings applied. Send the clients their new configuration."
+      : "Settings applied"));
     refresh();
   } catch (err) {
     $("#settings-error").textContent = err.message;
@@ -747,14 +747,14 @@ $("#password-form").addEventListener("submit", async (e) => {
   const f = e.target;
   $("#password-error").textContent = "";
   if (f.new.value !== f.confirm.value) {
-    $("#password-error").textContent = "Les mots de passe ne correspondent pas.";
+    $("#password-error").textContent = t("The passwords do not match.");
     return;
   }
   setBusy(f, true);
   try {
     await api("POST", "/api/account/password", { current: f.current.value, new: f.new.value, code: f.code.value.trim() });
     f.reset();
-    toast("Mot de passe changé, reconnectez-vous.");
+    toast(t("Password changed, sign in again."));
     showLogin();
   } catch (err) {
     $("#password-error").textContent = err.message;
@@ -773,7 +773,7 @@ function renderUpdate() {
   const v = (x) => (x ? `v${x}` : "?");
   $("#app-version").textContent = v(u.current);
   $("#update-pill").classList.toggle("hidden", !u.available);
-  $("#update-pill").textContent = `${v(u.latest)} disponible`;
+  $("#update-pill").textContent = t("{v} available", { v: v(u.latest) });
   const dismissed = u.available && sessionStorage.getItem(dismissKey(u.latest));
   $("#update-banner").classList.toggle("hidden", !u.available || !!dismissed);
   $("#banner-version").textContent = v(u.latest);
@@ -782,13 +782,13 @@ function renderUpdate() {
   $("#ver-current").textContent = v(u.current);
   const state = $("#ver-state");
   state.className = "badge " + (u.available ? "new" : u.latest ? "ok" : "");
-  state.textContent = u.available ? `${v(u.latest)} disponible` : u.latest ? "à jour" : "non vérifiée";
+  state.textContent = u.available ? t("{v} available", { v: v(u.latest) }) : t(u.latest ? "up to date" : "not checked");
   $("#ver-update").classList.toggle("hidden", !u.available);
   let detail;
-  if (!u.checks_enabled) detail = "Vérification automatique désactivée (CURSUS_UPDATE_CHECK=0).";
-  else if (u.error) detail = `Dernière vérification en échec : ${u.error}`;
-  else if (u.checked_at) detail = `Dernière vérification ${ago(u.checked_at)}. Vérification automatique toutes les 6 h.`;
-  else detail = "Première vérification en cours…";
+  if (!u.checks_enabled) detail = t("Automatic checks are off (CURSUS_UPDATE_CHECK=0).");
+  else if (u.error) detail = t("Last check failed: {error}", { error: u.error });
+  else if (u.checked_at) detail = t("Last checked {ago}. Automatic check every 6 h.", { ago: ago(u.checked_at) });
+  else detail = t("First check in progress…");
   $("#ver-detail").textContent = detail;
 }
 
@@ -802,8 +802,8 @@ async function checkUpdate(btn) {
   try {
     ui.update = await api("POST", "/api/update/check");
     renderUpdate();
-    toast(ui.update.error ? `Vérification impossible : ${ui.update.error}` : ui.update.available
-      ? `Nouvelle version v${ui.update.latest} disponible` : "Cursus est à jour", !!ui.update.error);
+    toast(ui.update.error ? t("Check failed: {error}", { error: ui.update.error }) : ui.update.available
+      ? t("New version v{v} available", { v: ui.update.latest }) : t("Cursus is up to date"), !!ui.update.error);
   } catch (err) {
     toast(err.message, true);
   } finally {
@@ -829,11 +829,11 @@ $("#update-go").addEventListener("click", async () => {
   const target = ui.update?.latest;
   $("#update-ask").classList.add("hidden");
   $("#update-progress").classList.remove("hidden");
-  $("#update-step").textContent = "Téléchargement et vérification de la somme SHA-256…";
+  $("#update-step").textContent = t("Downloading and verifying the SHA-256 checksum…");
   clearInterval(ui.timer);
   try {
     const r = await api("POST", "/api/update");
-    $("#update-step").textContent = `Version v${r.updated_to} installée. Redémarrage du service…`;
+    $("#update-step").textContent = t("Version v{v} installed. Restarting the service…", { v: r.updated_to });
   } catch (err) {
     $("#update-ask").classList.remove("hidden");
     $("#update-progress").classList.add("hidden");
@@ -847,14 +847,14 @@ $("#update-go").addEventListener("click", async () => {
     try {
       const h = await (await fetch("/api/health", { cache: "no-store" })).json();
       if (h.version === target) {
-        $("#update-step").textContent = `Cursus v${h.version} est en ligne. Rechargement…`;
+        $("#update-step").textContent = t("Cursus v{v} is online. Reloading…", { v: h.version });
         await sleep(800);
         location.reload();
         return;
       }
     } catch { /* server restarting */ }
   }
-  $("#update-step").textContent = "Le service ne répond pas encore. Vérifiez « systemctl status cursus » puis rechargez la page.";
+  $("#update-step").textContent = t("The service does not answer yet. Check “systemctl status cursus”, then reload the page.");
 });
 
 // --- Metrics charts ------------------------------------------------------------
@@ -866,8 +866,8 @@ const RANGES = ["1h", "12h", "24h", "7d"];
 ui.range = RANGES.includes(localStorage.getItem("cursus-range")) ? localStorage.getItem("cursus-range") : "1h";
 ui.metrics = null;
 
-const fmtPct = (v) => `${v.toLocaleString("fr-FR", { maximumFractionDigits: v < 10 ? 1 : 0 })} %`;
-const fmtCount = (v) => v.toLocaleString("fr-FR", { maximumFractionDigits: 1 });
+const fmtPct = (v) => `${v.toLocaleString(LOCALE, { maximumFractionDigits: v < 10 ? 1 : 0 })}${LANG === "fr" ? " %" : "%"}`;
+const fmtCount = (v) => v.toLocaleString(LOCALE, { maximumFractionDigits: 1 });
 const fmtRate = (v) => `${bytes(v)}/s`;
 
 /** Round an axis maximum up to 1, 2, 2.5 or 5 x 10^n. */
@@ -887,28 +887,28 @@ function niceBytes(v) {
 
 const CHARTS = {
   online: {
-    series: [{ i: 3, label: "Connexions", cls: "s1" }],
+    series: [{ i: 3, label: t("Connections"), cls: "s1" }],
     fmt: fmtCount,
     // Whole connections only: a multiple of 4 gives integer ticks.
     yMax: (_d, max) => Math.max(4, Math.ceil(max / 4) * 4),
     current: (p) => fmtCount(p.online),
   },
   cpu: {
-    series: [{ i: 1, label: "Processeur", cls: "s1" }],
+    series: [{ i: 1, label: t("CPU"), cls: "s1" }],
     fmt: fmtPct,
     yMax: () => 100,
-    current: (p, d) => `${fmtPct(p.cpu)}${d.cpus ? ` · ${d.cpus} cœur${d.cpus > 1 ? "s" : ""}` : ""}`,
+    current: (p, d) => `${fmtPct(p.cpu)}${d.cpus ? ` · ${t(d.cpus > 1 ? "{n} cores" : "{n} core", { n: d.cpus })}` : ""}`,
   },
   mem: {
-    series: [{ i: 2, label: "Mémoire utilisée", cls: "s1" }],
+    series: [{ i: 2, label: t("Memory used"), cls: "s1" }],
     fmt: (v) => bytes(v),
     yMax: (d, max) => d.mem_total || niceMax(max),
     current: (p, d) => (d.mem_total ? `${bytes(p.mem)} / ${bytes(d.mem_total)}` : bytes(p.mem)),
   },
   traffic: {
     series: [
-      { i: 4, label: "Reçu", cls: "s1" },
-      { i: 5, label: "Envoyé", cls: "s2" },
+      { i: 4, label: t("Received"), cls: "s1" },
+      { i: 5, label: t("Sent"), cls: "s2" },
     ],
     fmt: fmtRate,
     yMax: (_d, max) => niceBytes(max),
@@ -919,12 +919,12 @@ const CHARTS = {
 function timeTick(t) {
   const d = new Date(t * 1000);
   return ui.range === "7d"
-    ? d.toLocaleDateString("fr-FR", { weekday: "short", day: "numeric" })
-    : d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+    ? d.toLocaleDateString(LOCALE, { weekday: "short", day: "numeric" })
+    : d.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
 }
 
 function fullTime(t) {
-  return new Date(t * 1000).toLocaleString("fr-FR", {
+  return new Date(t * 1000).toLocaleString(LOCALE, {
     weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
   });
 }
@@ -936,7 +936,7 @@ function drawChart(card, data) {
   $(".chart-value", card).textContent = data.latest ? cfg.current(data.latest, data) : "–";
   renderTable(card, cfg, pts);
   if (!pts.length) {
-    el.innerHTML = `<div class="empty-msg">Pas encore de données (un point toutes les 10 s)</div>`;
+    el.innerHTML = `<div class="empty-msg">${esc(t("No data yet (one point every 10 s)"))}</div>`;
     return;
   }
   const W = el.clientWidth || 400;
@@ -1083,14 +1083,14 @@ $$(".chart-card .chart").forEach((el) => {
 function renderTable(card, cfg, pts) {
   const wrap = $(".table-wrap", card);
   if (!pts.length) {
-    wrap.textContent = "Aucune donnée.";
+    wrap.textContent = t("No data.");
     return;
   }
   // At most 60 rows, evenly spread, newest first.
   const stride = Math.max(1, Math.ceil(pts.length / 60));
   const rows = [];
   for (let k = pts.length - 1; k >= 0; k -= stride) rows.push(pts[k]);
-  const head = `<tr><th>Heure</th>${cfg.series.map((s) => `<th>${esc(s.label)}</th>`).join("")}</tr>`;
+  const head = `<tr><th>${esc(t("Time"))}</th>${cfg.series.map((s) => `<th>${esc(s.label)}</th>`).join("")}</tr>`;
   const body = rows
     .map((p) => `<tr><td>${esc(fullTime(p[0]))}</td>${cfg.series.map((s) => `<td>${esc(cfg.fmt(p[s.i]))}</td>`).join("")}</tr>`)
     .join("");
@@ -1130,6 +1130,7 @@ $$(".range-picker button").forEach((b) =>
   }),
 );
 renderRangePicker();
+$$(".chart-value").forEach((el) => (el.dataset.label = t("Current")));
 
 let resizeTimer;
 window.addEventListener("resize", () => {
@@ -1152,17 +1153,18 @@ async function renderIfaces() {
       const n = esc(i.interface);
       const st = status.get(i.interface);
       const dot = st ? (st.up ? "on" : "off") : "";
-      const online = st ? `${st.peers_online} en ligne / ` : "";
+      const online = st ? `${esc(t("{n} online", { n: st.peers_online }))} / ` : "";
+      const exp = `<button class="btn btn-ghost btn-sm" data-action="export-interface" data-name="${n}">${esc(t("Export"))}</button>`;
       const del = ui.ifaces.length > 1
-        ? `<button class="btn btn-danger btn-sm" data-action="delete-interface" data-name="${n}">Supprimer</button>`
-        : `<span class="muted">dernière interface</span>`;
+        ? `<button class="btn btn-danger btn-sm" data-action="delete-interface" data-name="${n}">${esc(t("Delete"))}</button>`
+        : "";
       return `<tr>
         <td><div class="client-name"><span class="dot ${dot}"></span><span class="mono">${n}</span>${i.ipv6 ? `<span class="badge">IPv6</span>` : ""}</div></td>
         <td class="mono">${i.listen_port}</td>
         <td class="mono">${esc(i.vpn_cidr)}</td>
         <td>${online}${i.peers}</td>
         <td><code class="mono truncate">${esc(i.public_key)}</code></td>
-        <td class="right">${del}</td></tr>`;
+        <td class="right">${exp} ${del}</td></tr>`;
     })
     .join("");
 }
@@ -1192,7 +1194,7 @@ $("#iface-form").addEventListener("submit", async (e) => {
       code: f.code.value.trim(),
     });
     $("#iface-dialog").close();
-    toast(`Interface ${f.name.value.trim()} créée. Redirigez le port UDP ${f.listen_port.value} vers ce serveur.`);
+    toast(t("Interface {name} created. Forward UDP port {port} to this server.", { name: f.name.value.trim(), port: f.listen_port.value }));
     await refresh();
     renderIfaces();
   } catch (err) {
@@ -1205,17 +1207,150 @@ $("#iface-form").addEventListener("submit", async (e) => {
 
 function deleteIface(name) {
   withCode(
-    `Supprimer l'interface ${name} ?`,
-    `L'interface, ses clés et ses règles de pare-feu sont supprimées. Elle doit être vide (aucun client).`,
-    "Supprimer",
+    t("Delete interface {name}?", { name }),
+    t("The interface, its keys and its firewall rules are removed. It must have no clients left."),
+    t("Delete"),
     async (code) => {
       await api("DELETE", `/api/interfaces/${encodeURIComponent(name)}`, { code });
-      toast(`Interface ${name} supprimée`);
+      toast(t("Interface {name} deleted", { name }));
       if (ui.settingsIface === name) ui.settingsIface = null;
       await refresh();
       renderIfaces();
     },
   );
+}
+
+// --- Interface export / import -------------------------------------------------
+
+function saveFile(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function openExportDialog(name) {
+  const f = $("#export-form");
+  f.reset();
+  f.dataset.iface = name;
+  $("#export-title").textContent = t("Export {name}", { name });
+  $("#export-error").textContent = "";
+  $("#export-dialog").showModal();
+  f.passphrase.focus();
+}
+
+$("#export-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const name = f.dataset.iface;
+  $("#export-error").textContent = "";
+  if (f.passphrase.value !== f.confirm.value) {
+    $("#export-error").textContent = t("The passphrases do not match.");
+    return;
+  }
+  setBusy(f, true);
+  try {
+    const bundle = await api("POST", `/api/interfaces/${encodeURIComponent(name)}/export`, {
+      passphrase: f.passphrase.value,
+      code: f.code.value.trim(),
+    });
+    const day = new Date().toISOString().slice(0, 10);
+    saveFile(`cursus-${name}-${day}.json`, JSON.stringify(bundle, null, 2));
+    $("#export-dialog").close();
+    toast(t("{name} exported: keep the file and its passphrase safe", { name }));
+  } catch (err) {
+    $("#export-error").textContent = err.message;
+    f.code.value = "";
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+let importBundle = null;
+
+function openImportDialog() {
+  const f = $("#import-form");
+  f.reset();
+  importBundle = null;
+  $("#import-info").classList.add("hidden");
+  $("#import-error").textContent = "";
+  $("#import-dialog").showModal();
+}
+
+$("#import-form [name=file]").addEventListener("change", async (e) => {
+  importBundle = null;
+  $("#import-error").textContent = "";
+  const info = $("#import-info");
+  info.classList.add("hidden");
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    const b = JSON.parse(await file.text());
+    if (b.format !== "cursus-interface") throw new Error();
+    importBundle = b;
+    info.textContent = t("{name}, {n} client(s), exported on {date} by Cursus {v}.", {
+      name: b.interface, n: b.peers, date: dateFmt(b.created_at), v: b.cursus,
+    });
+    info.classList.remove("hidden");
+    // Suggest a free name when this one is already taken here.
+    if (ui.ifaces.some((i) => i.interface === b.interface)) {
+      e.target.form.name.value = ui.ifaceSuggestion?.name || "";
+      e.target.form.name.closest("details").open = true;
+    }
+  } catch {
+    $("#import-error").textContent = t("This file is not a Cursus interface export.");
+  }
+});
+
+$("#import-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  $("#import-error").textContent = "";
+  if (!importBundle) {
+    $("#import-error").textContent = t("This file is not a Cursus interface export.");
+    return;
+  }
+  setBusy(f, true);
+  try {
+    const body = { bundle: importBundle, passphrase: f.passphrase.value, code: f.code.value.trim() };
+    if (f.name.value.trim()) body.name = f.name.value.trim();
+    if (f.listen_port.value) body.listen_port = Number(f.listen_port.value);
+    if (f.endpoint.value.trim()) body.endpoint = f.endpoint.value.trim();
+    const r = await api("POST", "/api/interfaces/import", body);
+    $("#import-dialog").close();
+    toast(t("Interface {name} imported with {n} client(s). Forward UDP port {port} to this server.", {
+      name: r.interface, n: r.peers, port: r.listen_port,
+    }));
+    await loadSettings();
+    await refresh();
+    renderIfaces();
+  } catch (err) {
+    $("#import-error").textContent = err.message;
+    f.code.value = "";
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+// --- Language --------------------------------------------------------------------
+
+function renderLangToggle() {
+  $$("[data-action=toggle-lang]").forEach((btn) => {
+    btn.textContent = LANG === "fr" ? "EN" : "FR";
+    btn.title = LANG === "fr" ? "Switch to English" : "Passer en français";
+    btn.setAttribute("aria-label", btn.title);
+    btn.lang = LANG === "fr" ? "en" : "fr";
+  });
+}
+renderLangToggle();
+
+function toggleLang() {
+  try { localStorage.setItem("cursus-lang", LANG === "fr" ? "en" : "fr"); } catch { /* storage blocked */ }
+  location.reload();
 }
 
 // --- Theme and account menu ----------------------------------------------------
@@ -1225,10 +1360,10 @@ function currentTheme() {
 }
 
 function renderThemeToggle() {
-  const next = currentTheme() === "light" ? "sombre" : "clair";
+  const label = t(currentTheme() === "light" ? "Switch to dark mode" : "Switch to light mode");
   $$("[data-action=toggle-theme]").forEach((btn) => {
-    btn.setAttribute("aria-label", `Passer en mode ${next}`);
-    btn.title = `Passer en mode ${next}`;
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
   });
 }
 
@@ -1281,7 +1416,7 @@ async function loadHa() {
   $("#ha-status").classList.toggle("hidden", !c.configured);
   $("#ha-setup").classList.toggle("hidden", c.configured);
   const alerts = [];
-  if (!c.keepalived) alerts.push("keepalived n'est pas encore installé : Cursus l'installe automatiquement au démarrage et à l'activation de la haute disponibilité.");
+  if (!c.keepalived) alerts.push(t("keepalived is not installed yet: Cursus installs it on start and when high availability is turned on."));
   if (!c.configured) {
     $("#ha-alerts").innerHTML = "";
 
@@ -1290,17 +1425,17 @@ async function loadHa() {
   }
   const primary = c.role === "primary";
   $("#ha-role").innerHTML = primary
-    ? `Primaire <span class="badge ok">référence</span>`
-    : `Secondaire <span class="badge">lecture seule</span>`;
+    ? `${esc(t("Primary"))} <span class="badge ok">${esc(t("reference"))}</span>`
+    : `${esc(t("Secondary"))} <span class="badge">${esc(t("read-only"))}</span>`;
   $("#ha-vip").innerHTML = c.vip
-    ? `${esc(c.vip)} <span class="badge ${c.holds_vip ? "ok" : ""}">${c.holds_vip ? "actif ici" : "sur l'autre"}</span>`
-    : "aucune";
+    ? `${esc(c.vip)} <span class="badge ${c.holds_vip ? "ok" : ""}">${esc(t(c.holds_vip ? "active here" : "on the other one"))}</span>`
+    : esc(t("not set"));
   $("#ha-sync").innerHTML = c.last_sync
-    ? `${ago(c.last_sync)} <span class="badge ${c.last_error ? "disabled" : "ok"}">${c.last_error ? "erreur" : "ok"}</span>`
-    : `jamais <span class="badge">${primary ? "en attente" : "attente du primaire"}</span>`;
+    ? `${ago(c.last_sync)} <span class="badge ${c.last_error ? "disabled" : "ok"}">${esc(t(c.last_error ? "error" : "ok"))}</span>`
+    : `${esc(t("never"))} <span class="badge">${esc(t(primary ? "pending" : "waiting for the primary"))}</span>`;
   $("#ha-peer").textContent = c.peer_url + (c.peer_version ? ` · v${c.peer_version}` : "");
-  if (c.last_error) alerts.push(`Dernière synchronisation en échec : ${c.last_error}`);
-  if (!c.vip && primary) alerts.push("Aucune IP virtuelle : la configuration est synchronisée mais la bascule reste manuelle.");
+  if (c.last_error) alerts.push(t("Last sync failed: {error}", { error: tError(c.last_error) }));
+  if (!c.vip && primary) alerts.push(t("No virtual IP: the configuration is synced but failover stays manual."));
   $("#ha-alerts").innerHTML = alerts.map((a) => `<div class="callout warn">⚠ ${esc(a)}</div>`).join("");
   $("#ha-sync-btn").classList.toggle("hidden", !primary);
   $("#ha-demote-btn").classList.toggle("hidden", !primary);
@@ -1328,7 +1463,7 @@ function haForm(formId, mode) {
         $("#cluster-secret").textContent = r.secret;
         $("#secret-dialog").showModal();
       }
-      toast(mode === "primary" ? "Ce serveur est maintenant le primaire" : "Ce serveur a rejoint le primaire : la configuration arrive");
+      toast(t(mode === "primary" ? "This server is now the primary" : "This server joined the primary: the configuration is on its way"));
       await loadHa();
       refresh();
     } catch (ex) {
@@ -1346,7 +1481,7 @@ async function haAction(action) {
   if (action === "ha-sync-now") {
     try {
       await api("POST", "/api/cluster/sync-now");
-      toast("Synchronisation effectuée");
+      toast(t("Sync done"));
     } catch (err) {
       toast(err.message, true);
     }
@@ -1354,14 +1489,14 @@ async function haAction(action) {
     return;
   }
   const texts = {
-    "ha-promote": ["Promouvoir ce serveur en primaire ?", "À faire si le primaire est perdu. L'ancien primaire ne pourra plus écraser cette configuration ; il faudra le repasser en secondaire.", "Promouvoir", "POST", "/api/cluster/promote"],
-    "ha-demote": ["Repasser ce serveur en secondaire ?", "Il deviendra lecture seule et recevra la configuration de l'autre serveur.", "Repasser en secondaire", "POST", "/api/cluster/demote"],
-    "ha-off": ["Désactiver la haute disponibilité ?", "La synchronisation s'arrête et l'IP virtuelle est retirée de ce serveur (keepalived arrêté). La configuration VPN reste en place.", "Désactiver", "PUT", "/api/cluster"],
+    "ha-promote": ["Promote this server to primary?", "Do this if the primary is lost. The old primary can no longer overwrite this configuration; it will have to be turned back into a secondary.", "Promote", "POST", "/api/cluster/promote"],
+    "ha-demote": ["Turn this server back into a secondary?", "It becomes read-only and receives the configuration of the other server.", "Back to secondary", "POST", "/api/cluster/demote"],
+    "ha-off": ["Turn off high availability?", "Sync stops and the virtual IP is removed from this server (keepalived stopped). The VPN configuration stays in place.", "Turn off", "PUT", "/api/cluster"],
   };
   const [title, text, ok, method, path] = texts[action];
-  withCode(title, text, ok, async (code) => {
+  withCode(t(title), t(text), t(ok), async (code) => {
     await api(method, path, method === "PUT" ? { mode: "off", code } : { code });
-    toast("Fait");
+    toast(t("Done"));
     await loadHa();
     refresh();
   });
@@ -1376,11 +1511,14 @@ document.addEventListener("click", (e) => {
   switch (action) {
     case "logout": closeUserMenu(); logout(); break;
     case "toggle-theme": toggleTheme(); break;
+    case "toggle-lang": toggleLang(); break;
+    case "export-interface": openExportDialog(name); break;
+    case "import-interface": openImportDialog(); break;
     case "login-back": loginChallenge = null; showLoginStep("password"); break;
     case "forget-device":
       closeUserMenu();
       api("POST", "/api/login/forget-device")
-        .then(() => toast("Cet appareil n'est plus de confiance : le code sera redemandé à la prochaine connexion"))
+        .then(() => toast(t("This device is no longer trusted: the code will be asked at the next sign-in")))
         .catch((err) => toast(err.message, true));
       break;
     case "ha-sync-now":
@@ -1410,6 +1548,7 @@ document.addEventListener("click", (e) => {
 // --- Boot ------------------------------------------------------------------------
 
 (async () => {
+  translatePage();
   try {
     const me = await api("GET", "/api/me");
     await showApp(me.username);

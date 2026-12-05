@@ -5,6 +5,7 @@ mod cluster;
 mod metrics;
 mod state;
 mod system;
+mod transfer;
 mod update;
 mod web;
 mod wg;

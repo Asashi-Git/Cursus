@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,31 +8,35 @@
   <link rel="icon" href="/logo.svg" type="image/svg+xml">
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/app.css">
+  <script src="/i18n.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <!-- Login -->
   <main id="login" class="login hidden">
-    <button class="icon-btn login-theme" data-action="toggle-theme" type="button" aria-label="Changer de thème">
-      <svg class="ico theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>
-      <svg class="ico theme-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg>
-    </button>
+    <div class="login-tools">
+      <button class="icon-btn lang-btn" data-action="toggle-lang" type="button"></button>
+      <button class="icon-btn" data-action="toggle-theme" type="button" aria-label="Switch theme">
+        <svg class="ico theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>
+        <svg class="ico theme-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg>
+      </button>
+    </div>
     <form id="login-form" class="login-card" autocomplete="on">
       <div class="brand brand-lg">
         <img src="/logo.svg" alt="" width="40" height="40">
         <div>
           <h1>Cursus</h1>
-          <p class="muted">Relais réservés aux porteurs de laissez-passer</p>
+          <p class="muted">Relays reserved for pass holders</p>
         </div>
       </div>
-      <label>Utilisateur
+      <label>Username
         <input name="username" autocomplete="username" required autofocus>
       </label>
-      <label>Mot de passe
+      <label>Password
         <input name="password" type="password" autocomplete="current-password" required>
       </label>
       <p id="login-error" class="form-error" role="alert"></p>
-      <button class="btn btn-primary btn-block" type="submit">Continuer</button>
+      <button class="btn btn-primary btn-block" type="submit">Continue</button>
     </form>
 
     <!-- Second step: 2FA code -->
@@ -40,28 +44,28 @@
       <div class="brand brand-lg">
         <img src="/logo.svg" alt="" width="40" height="40">
         <div>
-          <h1>Vérification en deux étapes</h1>
-          <p class="muted">Saisissez le code à 6 chiffres de votre application d'authentification pour <strong id="totp-user"></strong>.</p>
+          <h1>Two-step verification</h1>
+          <p class="muted">Enter the 6-digit code from your authenticator app for <strong id="totp-user"></strong>.</p>
         </div>
       </div>
-      <label>Code d'authentification
+      <label>Authentication code
         <input name="code" class="otp" inputmode="numeric" autocomplete="one-time-code"
                pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
       </label>
       <fieldset class="remember">
-        <legend>Ne plus demander de code sur cet appareil pendant</legend>
+        <legend>Do not ask for a code on this device for</legend>
         <div class="range-picker" role="radiogroup">
-          <label><input type="radio" name="remember" value="0" checked><span>Non</span></label>
+          <label><input type="radio" name="remember" value="0" checked><span>No</span></label>
           <label><input type="radio" name="remember" value="1"><span>1 h</span></label>
           <label><input type="radio" name="remember" value="3"><span>3 h</span></label>
           <label><input type="radio" name="remember" value="6"><span>6 h</span></label>
           <label><input type="radio" name="remember" value="24"><span>24 h</span></label>
         </div>
-        <p class="hint">Le mot de passe reste demandé. N'activez pas cette option sur un ordinateur partagé.</p>
+        <p class="hint">The password is still required. Do not use this on a shared computer.</p>
       </fieldset>
       <p id="totp-error" class="form-error" role="alert"></p>
-      <button class="btn btn-primary btn-block" type="submit">Vérifier</button>
-      <button class="btn btn-ghost btn-block" type="button" data-action="login-back">Retour</button>
+      <button class="btn btn-primary btn-block" type="submit">Verify</button>
+      <button class="btn btn-ghost btn-block" type="button" data-action="login-back">Back</button>
     </form>
   </main>
 
@@ -74,17 +78,17 @@
       </div>
       <nav>
         <a href="#dashboard" data-view="dashboard">
-          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>Tableau de bord</a>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>Dashboard</a>
         <a href="#clients" data-view="clients">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="11" rx="2"/><path d="M2.5 19.5h19"/></svg>Clients</a>
         <a href="#interfaces" data-view="interfaces">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6h7M7.2 8.2l3.6 7.6M16.8 8.2l-3.6 7.6"/></svg>Interfaces</a>
         <a href="#settings" data-view="settings">
-          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Paramètres</a>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Settings</a>
         <a href="#ha" data-view="ha">
-          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01M12 10v4"/></svg>Haute disponibilité</a>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01M12 10v4"/></svg>High availability</a>
         <a href="#users" data-view="users">
-          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18.5 14.9c1.5.8 2.5 2.4 3 5.1"/></svg>Utilisateurs</a>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18.5 14.9c1.5.8 2.5 2.4 3 5.1"/></svg>Users</a>
       </nav>
       <div class="sidebar-foot">
         <span id="app-version" class="muted mono version"></span>
@@ -93,10 +97,11 @@
 
     <div class="main">
     <header class="topbar">
-      <h1 id="page-title">Tableau de bord</h1>
+      <h1 id="page-title">Dashboard</h1>
       <div class="topbar-right">
-        <button id="update-pill" class="update-pill hidden" data-action="open-update" type="button">Mise à jour disponible</button>
-        <button class="icon-btn" data-action="toggle-theme" type="button" id="theme-toggle" aria-label="Passer en mode clair" title="Passer en mode clair">
+        <button id="update-pill" class="update-pill hidden" data-action="open-update" type="button">Update available</button>
+        <button class="icon-btn lang-btn" data-action="toggle-lang" type="button"></button>
+        <button class="icon-btn" data-action="toggle-theme" type="button" id="theme-toggle" aria-label="Switch to light mode" title="Switch to light mode">
           <svg class="ico theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>
           <svg class="ico theme-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg>
         </button>
@@ -107,96 +112,96 @@
             <svg class="ico chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
           </button>
           <div class="user-panel hidden" id="user-panel" role="menu">
-            <div class="user-panel-head"><span class="muted">Connecté en tant que</span><strong id="whoami-2"></strong></div>
+            <div class="user-panel-head"><span class="muted">Signed in as</span><strong id="whoami-2"></strong></div>
             <a href="#account" role="menuitem" data-action="close-user-menu">
-              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>Mon compte</a>
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>My account</a>
             <a href="#users" role="menuitem" data-action="close-user-menu">
-              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18.5 14.9c1.5.8 2.5 2.4 3 5.1"/></svg>Utilisateurs</a>
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18.5 14.9c1.5.8 2.5 2.4 3 5.1"/></svg>Users</a>
             <button type="button" role="menuitem" data-action="forget-device">
-              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Ne plus faire confiance à cet appareil</button>
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Stop trusting this device</button>
             <button type="button" role="menuitem" data-action="logout">
-              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M9 16l-4-4 4-4M5 12h11"/></svg>Déconnexion</button>
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M9 16l-4-4 4-4M5 12h11"/></svg>Sign out</button>
           </div>
         </div>
       </div>
     </header>
     <main class="content">
       <div id="replica-banner" class="callout warn hidden" role="status">
-        Nœud <strong>secondaire</strong> : lecture seule. Les modifications se font sur le primaire, qui les synchronise ici.
+        Read-only <strong>secondary</strong> node. Make changes on the primary, which syncs them here.
       </div>
       <div id="update-banner" class="update-banner hidden" role="status">
-        <div><strong>Nouvelle version disponible : <span id="banner-version"></span></strong>
-          <span class="muted">Vous utilisez la version <span id="banner-current"></span>.</span></div>
+        <div><strong>New version available: <span id="banner-version"></span></strong>
+          <span class="muted">You are running <span id="banner-current"></span>.</span></div>
         <div class="banner-actions">
-          <a id="banner-notes" class="btn btn-ghost btn-sm" target="_blank" rel="noopener noreferrer">Notes de version</a>
-          <button class="btn btn-primary btn-sm" data-action="open-update" type="button">Mettre à jour</button>
-          <button class="btn btn-ghost btn-sm" data-action="dismiss-update" type="button" aria-label="Masquer">✕</button>
+          <a id="banner-notes" class="btn btn-ghost btn-sm" target="_blank" rel="noopener noreferrer">Release notes</a>
+          <button class="btn btn-primary btn-sm" data-action="open-update" type="button">Update</button>
+          <button class="btn btn-ghost btn-sm" data-action="dismiss-update" type="button" aria-label="Dismiss">✕</button>
         </div>
       </div>
       <!-- Dashboard -->
       <section id="view-dashboard" class="view">
         <header class="page-head">
-          <div><h2>Tableau de bord</h2><p class="muted">État du relais WireGuard</p></div>
+          <div><h2>Dashboard</h2><p class="muted">WireGuard relay status</p></div>
         </header>
         <div class="stats">
-          <div class="card stat"><span class="stat-label">Clients en ligne</span><strong id="st-online">–</strong></div>
+          <div class="card stat"><span class="stat-label">Clients online</span><strong id="st-online">–</strong></div>
           <div class="card stat"><span class="stat-label">Interface</span><strong id="st-iface">–</strong></div>
-          <div class="card stat"><span class="stat-label">Mode de sortie</span><strong id="st-mode">–</strong></div>
-          <div class="card stat"><span class="stat-label">Point d'accès</span><strong id="st-endpoint" class="mono">–</strong></div>
+          <div class="card stat"><span class="stat-label">Exit mode</span><strong id="st-mode">–</strong></div>
+          <div class="card stat"><span class="stat-label">Endpoint</span><strong id="st-endpoint" class="mono">–</strong></div>
         </div>
         <div id="st-warnings"></div>
         <section class="metrics" aria-labelledby="metrics-title">
           <div class="metrics-head">
-            <h3 id="metrics-title">Activité du serveur</h3>
-            <div class="range-picker" role="radiogroup" aria-label="Période affichée">
+            <h3 id="metrics-title">Server activity</h3>
+            <div class="range-picker" role="radiogroup" aria-label="Time range">
               <button type="button" role="radio" data-range="1h">1 h</button>
               <button type="button" role="radio" data-range="12h">12 h</button>
               <button type="button" role="radio" data-range="24h">24 h</button>
-              <button type="button" role="radio" data-range="7d">7 j</button>
+              <button type="button" role="radio" data-range="7d">7 d</button>
             </div>
           </div>
           <div class="metric-grid" id="metric-grid">
             <figure class="card chart-card" data-chart="online">
-              <figcaption><span class="chart-title">Connexions actives</span><strong class="chart-value" id="mv-online">–</strong></figcaption>
-              <div class="chart" role="img" aria-label="Connexions actives dans le temps"></div>
-              <details class="chart-table"><summary>Voir les données</summary><div class="table-wrap"></div></details>
+              <figcaption><span class="chart-title">Active connections</span><strong class="chart-value" id="mv-online">–</strong></figcaption>
+              <div class="chart" role="img" aria-label="Active connections over time"></div>
+              <details class="chart-table"><summary>Show data</summary><div class="table-wrap"></div></details>
             </figure>
             <figure class="card chart-card" data-chart="cpu">
-              <figcaption><span class="chart-title">Processeur</span><strong class="chart-value" id="mv-cpu">–</strong></figcaption>
-              <div class="chart" role="img" aria-label="Utilisation du processeur dans le temps"></div>
-              <details class="chart-table"><summary>Voir les données</summary><div class="table-wrap"></div></details>
+              <figcaption><span class="chart-title">CPU</span><strong class="chart-value" id="mv-cpu">–</strong></figcaption>
+              <div class="chart" role="img" aria-label="CPU usage over time"></div>
+              <details class="chart-table"><summary>Show data</summary><div class="table-wrap"></div></details>
             </figure>
             <figure class="card chart-card" data-chart="mem">
-              <figcaption><span class="chart-title">Mémoire</span><strong class="chart-value" id="mv-mem">–</strong></figcaption>
-              <div class="chart" role="img" aria-label="Mémoire utilisée dans le temps"></div>
-              <details class="chart-table"><summary>Voir les données</summary><div class="table-wrap"></div></details>
+              <figcaption><span class="chart-title">Memory</span><strong class="chart-value" id="mv-mem">–</strong></figcaption>
+              <div class="chart" role="img" aria-label="Memory used over time"></div>
+              <details class="chart-table"><summary>Show data</summary><div class="table-wrap"></div></details>
             </figure>
             <figure class="card chart-card" data-chart="traffic">
-              <figcaption><span class="chart-title">Débit VPN</span><strong class="chart-value" id="mv-traffic">–</strong></figcaption>
-              <div class="legend" aria-hidden="true"><span class="key key-1"></span>Reçu<span class="key key-2"></span>Envoyé</div>
-              <div class="chart" role="img" aria-label="Débit reçu et envoyé dans le temps"></div>
-              <details class="chart-table"><summary>Voir les données</summary><div class="table-wrap"></div></details>
+              <figcaption><span class="chart-title">VPN throughput</span><strong class="chart-value" id="mv-traffic">–</strong></figcaption>
+              <div class="legend" aria-hidden="true"><span class="key key-1"></span>Received<span class="key key-2"></span>Sent</div>
+              <div class="chart" role="img" aria-label="Received and sent throughput over time"></div>
+              <details class="chart-table"><summary>Show data</summary><div class="table-wrap"></div></details>
             </figure>
           </div>
         </section>
         <div class="grid-2">
           <div class="card">
-            <h3>Routage des clients</h3>
+            <h3>Client routing</h3>
             <div id="routing-explain"></div>
           </div>
           <div class="card">
-            <h3>Serveur</h3>
+            <h3>Server</h3>
             <dl class="kv">
-              <dt>Réseau VPN</dt><dd id="st-cidr" class="mono">–</dd>
-              <dt>IP du serveur</dt><dd id="st-server-ip" class="mono">–</dd>
-              <dt>IPv6 du tunnel</dt><dd id="st-ipv6" class="mono">–</dd>
-              <dt>Interface de sortie</dt><dd id="st-wan" class="mono">–</dd>
-              <dt>IP LAN</dt><dd id="st-lan" class="mono">–</dd>
-              <dt>Pare-feu</dt><dd id="st-fw">–</dd>
-              <dt>Forwarding IPv4</dt><dd id="st-fwd">–</dd>
-              <dt>Clé publique</dt>
+              <dt>VPN network</dt><dd id="st-cidr" class="mono">–</dd>
+              <dt>Server IP</dt><dd id="st-server-ip" class="mono">–</dd>
+              <dt>Tunnel IPv6</dt><dd id="st-ipv6" class="mono">–</dd>
+              <dt>Outgoing interface</dt><dd id="st-wan" class="mono">–</dd>
+              <dt>LAN IP</dt><dd id="st-lan" class="mono">–</dd>
+              <dt>Firewall</dt><dd id="st-fw">–</dd>
+              <dt>IPv4 forwarding</dt><dd id="st-fwd">–</dd>
+              <dt>Public key</dt>
               <dd><code id="st-pubkey" class="mono truncate">–</code>
-                <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="st-pubkey">Copier</button></dd>
+                <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="st-pubkey">Copy</button></dd>
             </dl>
           </div>
         </div>
@@ -207,8 +212,8 @@
             <p id="ver-detail" class="muted spaced"></p>
           </div>
           <div class="banner-actions">
-            <button class="btn btn-ghost" data-action="check-update" type="button">Vérifier maintenant</button>
-            <button id="ver-update" class="btn btn-primary hidden" data-action="open-update" type="button">Mettre à jour</button>
+            <button class="btn btn-ghost" data-action="check-update" type="button">Check now</button>
+            <button id="ver-update" class="btn btn-primary hidden" data-action="open-update" type="button">Update</button>
           </div>
         </div>
       </section>
@@ -216,22 +221,22 @@
       <!-- Clients -->
       <section id="view-clients" class="view hidden">
         <header class="page-head">
-          <div><h2>Clients</h2><p class="muted">Chaque client reçoit une IP fixe dans le réseau VPN</p></div>
+          <div><h2>Clients</h2><p class="muted">Each client gets a fixed IP in the VPN network</p></div>
           <div class="head-actions">
-            <input id="client-search" class="search" type="search" placeholder="Rechercher…">
-            <button class="btn btn-primary" data-action="new-client">+ Nouveau client</button>
+            <input id="client-search" class="search" type="search" placeholder="Search…">
+            <button class="btn btn-primary" data-action="new-client">+ New client</button>
           </div>
         </header>
         <div class="card table-card">
           <table class="table">
             <thead><tr>
-              <th>Client</th><th>IP VPN</th><th>Tunnel</th><th>Dernière activité</th><th>Trafic</th><th class="right">Actions</th>
+              <th>Client</th><th>VPN IP</th><th>Tunnel</th><th>Last activity</th><th>Traffic</th><th class="right">Actions</th>
             </tr></thead>
             <tbody id="clients-body"></tbody>
           </table>
           <div id="clients-empty" class="empty hidden">
-            <p>Aucun client pour l'instant.</p>
-            <button class="btn btn-primary" data-action="new-client">Créer le premier client</button>
+            <p>No clients yet.</p>
+            <button class="btn btn-primary" data-action="new-client">Create the first client</button>
           </div>
         </div>
       </section>
@@ -239,159 +244,161 @@
       <!-- Interfaces -->
       <section id="view-interfaces" class="view hidden">
         <header class="page-head">
-          <div><h2>Interfaces WireGuard</h2><p class="muted">Chaque interface a ses clés, son port UDP, son réseau VPN et ses clients</p></div>
+          <div><h2>WireGuard interfaces</h2><p class="muted">Each interface has its own keys, UDP port, VPN network and clients</p></div>
           <div class="head-actions">
-            <button class="btn btn-primary" data-action="new-interface" type="button">+ Nouvelle interface</button>
+            <button class="btn" data-action="import-interface" type="button">Import</button>
+            <button class="btn btn-primary" data-action="new-interface" type="button">+ New interface</button>
           </div>
         </header>
         <div class="card table-card">
           <table class="table">
-            <thead><tr><th>Interface</th><th>Port UDP</th><th>Réseau VPN</th><th>Clients</th><th>Clé publique</th><th class="right">Actions</th></tr></thead>
+            <thead><tr><th>Interface</th><th>UDP port</th><th>VPN network</th><th>Clients</th><th>Public key</th><th class="right">Actions</th></tr></thead>
             <tbody id="ifaces-body"></tbody>
           </table>
         </div>
-        <p class="muted spaced">Pensez à rediriger chaque port UDP vers ce serveur sur votre routeur, et à créer une route statique pour chaque réseau VPN en mode routé.</p>
+        <p class="muted spaced">Forward each UDP port to this server on your router and, in routed mode, add a static route for each VPN network.</p>
+        <p class="muted spaced">Export saves an interface with its keys, settings and clients in an encrypted file. Import it on another Cursus server: the clients keep working once the endpoint points to the new server.</p>
       </section>
 
       <!-- Settings -->
       <section id="view-settings" class="view hidden">
         <header class="page-head">
-          <div><h2>Paramètres</h2><p class="muted">Appliqués immédiatement au serveur</p></div>
+          <div><h2>Settings</h2><p class="muted">Applied to the server immediately</p></div>
           <label class="inline-select">Interface<select id="settings-iface"></select></label>
         </header>
         <form id="settings-form" class="card form-grid">
-          <label>Point d'accès public (IP ou FQDN)<input name="endpoint" required></label>
-          <label>Port UDP<input name="listen_port" type="number" min="1" max="65535" required></label>
-          <label>Réseau VPN<input name="vpn_cidr" class="mono" required></label>
-          <label>DNS par défaut des clients<input name="default_dns" placeholder="1.1.1.1"></label>
-          <label class="span-2">Réseaux proposés en split tunnel (un par ligne)
+          <label>Public endpoint (IP or FQDN)<input name="endpoint" required></label>
+          <label>UDP port<input name="listen_port" type="number" min="1" max="65535" required></label>
+          <label>VPN network<input name="vpn_cidr" class="mono" required></label>
+          <label>Default client DNS<input name="default_dns" placeholder="1.1.1.1"></label>
+          <label class="span-2">Networks offered for split tunnel (one per line)
             <textarea name="split_presets" rows="4" class="mono"></textarea></label>
           <div class="span-2 toggle-row">
             <label class="switch"><input type="checkbox" name="nat"><span></span></label>
             <div>
-              <strong>Masquer les clients derrière l'IP du serveur (NAT)</strong>
-              <p class="muted">Désactivé (recommandé) : chaque client garde son IP VPN, vos règles de pare-feu
-                peuvent cibler chaque client. Nécessite une route statique sur votre routeur.</p>
+              <strong>Hide clients behind the server IP (NAT)</strong>
+              <p class="muted">Off (recommended): each client keeps its VPN IP and your firewall rules
+                can target each client. Needs a static route on your router.</p>
             </div>
           </div>
           <div class="span-2 toggle-row">
             <label class="switch"><input type="checkbox" name="client_isolation"><span></span></label>
             <div>
-              <strong>Isoler les clients entre eux</strong>
-              <p class="muted">Les clients VPN ne peuvent plus se joindre les uns les autres (ils gardent l'accès au serveur et aux réseaux autorisés).</p>
+              <strong>Isolate clients from each other</strong>
+              <p class="muted">VPN clients can no longer reach each other (they keep access to the server and to the allowed networks).</p>
             </div>
           </div>
           <div class="span-2 toggle-row">
             <label class="switch"><input type="checkbox" name="lan_to_clients"><span></span></label>
             <div>
-              <strong>Autoriser le LAN à joindre les clients</strong>
-              <p class="muted">Les machines du réseau local peuvent ouvrir des connexions vers les clients VPN (mode routé). Désactivé : seules les réponses passent, plus le trafic vers les réseaux de site.</p>
+              <strong>Let the LAN reach the clients</strong>
+              <p class="muted">Hosts on the local network can open connections to VPN clients (routed mode). Off: only replies get through, plus traffic to site networks.</p>
             </div>
           </div>
           <div class="span-2 toggle-row">
             <label class="switch"><input type="checkbox" name="ipv6"><span></span></label>
             <div class="grow">
-              <strong>IPv6 dans le tunnel</strong>
-              <p class="muted">Chaque client reçoit aussi une adresse IPv6 (même numéro que son IPv4). Désactivé : en tunnel complet l'IPv6 du client est bloqué pour éviter les fuites.</p>
+              <strong>IPv6 in the tunnel</strong>
+              <p class="muted">Each client also gets an IPv6 address (same number as its IPv4). Off: in full tunnel the client's IPv6 is blocked to prevent leaks.</p>
               <div class="form-grid inner ipv6-only">
-                <label>Réseau IPv6 du tunnel<input name="vpn_cidr6" class="mono"></label>
-                <label class="check"><input type="checkbox" name="nat6"> NAT66 vers Internet <span class="muted">(nécessaire avec un préfixe ULA fd…)</span></label>
+                <label>Tunnel IPv6 network<input name="vpn_cidr6" class="mono"></label>
+                <label class="check"><input type="checkbox" name="nat6"> NAT66 to the Internet <span class="muted">(needed with a ULA prefix fd…)</span></label>
               </div>
             </div>
           </div>
           <details class="span-2">
-            <summary>Options avancées</summary>
+            <summary>Advanced options</summary>
             <div class="form-grid inner">
-              <label>Pare-feu
+              <label>Firewall
                 <select name="firewall">
-                  <option value="auto">Automatique</option>
+                  <option value="auto">Automatic</option>
                   <option value="iptables">iptables</option>
                   <option value="nftables">nftables</option>
-                  <option value="none">Ne pas gérer</option>
+                  <option value="none">Do not manage</option>
                 </select></label>
-              <label>Interface de sortie (vide = auto)<input name="wan_interface" class="mono"></label>
+              <label>Outgoing interface (empty = auto)<input name="wan_interface" class="mono"></label>
               <label>MTU<input name="mtu" type="number" min="1280" max="9000"></label>
               <label>Keepalive (s)<input name="keepalive" type="number" min="0" max="3600"></label>
-              <label>FwMark de l'interface serveur<input name="fwmark" class="mono" placeholder="off, 51820 ou 0xca6c"></label>
+              <label>Server interface FwMark<input name="fwmark" class="mono" placeholder="off, 51820 or 0xca6c"></label>
             </div>
           </details>
           <p id="settings-error" class="form-error span-2" role="alert"></p>
-          <div class="span-2 right"><button class="btn btn-primary" type="submit">Enregistrer</button></div>
+          <div class="span-2 right"><button class="btn btn-primary" type="submit">Save</button></div>
         </form>
       </section>
 
       <!-- High availability -->
       <section id="view-ha" class="view hidden">
         <header class="page-head">
-          <div><h2>Haute disponibilité</h2><p class="muted">Deux serveurs Cursus avec la même configuration et une IP virtuelle (VRRP) qui bascule automatiquement</p></div>
+          <div><h2>High availability</h2><p class="muted">Two Cursus servers with the same configuration and a virtual IP (VRRP) that fails over automatically</p></div>
         </header>
 
         <div id="ha-status" class="hidden">
           <div class="stats">
-            <div class="card stat"><span class="stat-label">Rôle de ce serveur</span><strong id="ha-role">–</strong></div>
-            <div class="card stat"><span class="stat-label">IP virtuelle</span><strong id="ha-vip" class="mono">–</strong></div>
-            <div class="card stat"><span class="stat-label">Dernière synchronisation</span><strong id="ha-sync">–</strong></div>
-            <div class="card stat"><span class="stat-label">Autre serveur</span><strong id="ha-peer" class="mono">–</strong></div>
+            <div class="card stat"><span class="stat-label">Role of this server</span><strong id="ha-role">–</strong></div>
+            <div class="card stat"><span class="stat-label">Virtual IP</span><strong id="ha-vip" class="mono">–</strong></div>
+            <div class="card stat"><span class="stat-label">Last sync</span><strong id="ha-sync">–</strong></div>
+            <div class="card stat"><span class="stat-label">Other server</span><strong id="ha-peer" class="mono">–</strong></div>
           </div>
           <div id="ha-alerts"></div>
           <div class="card">
             <h3>Actions</h3>
             <div class="banner-actions">
-              <button class="btn" data-action="ha-sync-now" id="ha-sync-btn" type="button">Synchroniser maintenant</button>
-              <button class="btn" data-action="ha-promote" id="ha-promote-btn" type="button">Promouvoir en primaire</button>
-              <button class="btn" data-action="ha-demote" id="ha-demote-btn" type="button">Repasser en secondaire</button>
-              <button class="btn btn-danger" data-action="ha-off" type="button">Désactiver la haute disponibilité</button>
+              <button class="btn" data-action="ha-sync-now" id="ha-sync-btn" type="button">Sync now</button>
+              <button class="btn" data-action="ha-promote" id="ha-promote-btn" type="button">Promote to primary</button>
+              <button class="btn" data-action="ha-demote" id="ha-demote-btn" type="button">Back to secondary</button>
+              <button class="btn btn-danger" data-action="ha-off" type="button">Turn off high availability</button>
             </div>
           </div>
         </div>
 
         <div id="ha-setup" class="grid-2 hidden">
           <form id="ha-primary-form" class="card form-grid">
-            <div class="span-2"><h3>Ce serveur est le primaire</h3>
-              <p class="muted">Il garde la configuration de référence et la pousse au secondaire. Un secret partagé est généré.</p></div>
-            <label class="span-2">Adresse du serveur secondaire<input name="peer_url" class="mono" placeholder="https://192.168.60.122" required></label>
-            <label>IP virtuelle (avec préfixe)<input name="vip" class="mono" placeholder="192.168.60.120/24"></label>
-            <label>Identifiant VRRP (1-255)<input name="vrid" type="number" min="1" max="255" value="51"></label>
-            <label class="span-2">Interface réseau de l'IP virtuelle (vide = automatique)<input name="vrrp_interface" class="mono" placeholder="ens18"></label>
-            <label class="span-2">Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+            <div class="span-2"><h3>This server is the primary</h3>
+              <p class="muted">It keeps the reference configuration and pushes it to the secondary. A shared secret is generated.</p></div>
+            <label class="span-2">Address of the secondary server<input name="peer_url" class="mono" placeholder="https://192.168.60.122" required></label>
+            <label>Virtual IP (with prefix)<input name="vip" class="mono" placeholder="192.168.60.120/24"></label>
+            <label>VRRP ID (1-255)<input name="vrid" type="number" min="1" max="255" value="51"></label>
+            <label class="span-2">Network interface of the virtual IP (empty = automatic)<input name="vrrp_interface" class="mono" placeholder="ens18"></label>
+            <label class="span-2">Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
             <p class="form-error span-2" role="alert"></p>
-            <div class="span-2 right"><button class="btn btn-primary" type="submit">Activer en primaire</button></div>
+            <div class="span-2 right"><button class="btn btn-primary" type="submit">Enable as primary</button></div>
           </form>
           <form id="ha-secondary-form" class="card form-grid">
-            <div class="span-2"><h3>Ce serveur rejoint un primaire</h3>
-              <p class="muted">Il reçoit toute la configuration du primaire (interfaces, clients, utilisateurs) et passe en lecture seule.</p></div>
-            <label class="span-2">Adresse du serveur primaire<input name="peer_url" class="mono" placeholder="https://192.168.60.121" required></label>
-            <label class="span-2">Secret partagé (affiché sur le primaire)<input name="secret" class="mono" autocomplete="off" required></label>
-            <label class="span-2">Interface réseau de l'IP virtuelle (vide = automatique)<input name="vrrp_interface" class="mono" placeholder="ens18"></label>
-            <label class="span-2">Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+            <div class="span-2"><h3>This server joins a primary</h3>
+              <p class="muted">It receives the whole configuration of the primary (interfaces, clients, users) and becomes read-only.</p></div>
+            <label class="span-2">Address of the primary server<input name="peer_url" class="mono" placeholder="https://192.168.60.121" required></label>
+            <label class="span-2">Shared secret (shown on the primary)<input name="secret" class="mono" autocomplete="off" required></label>
+            <label class="span-2">Network interface of the virtual IP (empty = automatic)<input name="vrrp_interface" class="mono" placeholder="ens18"></label>
+            <label class="span-2">Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
             <p class="form-error span-2" role="alert"></p>
-            <div class="span-2 right"><button class="btn btn-primary" type="submit">Rejoindre en secondaire</button></div>
+            <div class="span-2 right"><button class="btn btn-primary" type="submit">Join as secondary</button></div>
           </form>
         </div>
 
         <div class="card spaced">
-          <h3>Mise en place</h3>
+          <h3>Setup</h3>
           <ol class="steps">
-            <li>Installez Cursus sur le second serveur (<code>curl -fsSL …/install.sh | sudo sh</code>, keepalived est inclus), puis <code>sudo cursus init</code>.</li>
-            <li>Sur le premier serveur : « Activer en primaire » avec l'adresse du second et une IP libre du LAN comme IP virtuelle. Copiez le secret affiché.</li>
-            <li>Sur le second serveur : « Rejoindre en secondaire » avec l'adresse du premier et ce secret. La configuration arrive en quelques secondes.</li>
-            <li>Sur pfSense : redirigez le port UDP WireGuard vers l'<strong>IP virtuelle</strong>, et en mode routé faites passer la route statique du réseau VPN par cette même IP.</li>
+            <li>Install Cursus on the second server (<code>curl -fsSL …/install.sh | sudo sh</code>, keepalived is included), then run <code>sudo cursus init</code>.</li>
+            <li>On the first server: “Enable as primary” with the address of the second one and a free LAN IP as virtual IP. Copy the secret it shows.</li>
+            <li>On the second server: “Join as secondary” with the address of the first one and that secret. The configuration arrives within seconds.</li>
+            <li>On pfSense: forward the WireGuard UDP port to the <strong>virtual IP</strong> and, in routed mode, point the static route of the VPN network to that same IP.</li>
           </ol>
-          <p class="muted spaced">Les deux serveurs doivent pouvoir se joindre en HTTPS et échanger le protocole VRRP (IP 112). Gardez leurs horloges synchronisées (NTP).</p>
+          <p class="muted spaced">Both servers must reach each other over HTTPS and exchange VRRP (IP protocol 112). Keep their clocks in sync (NTP).</p>
         </div>
       </section>
 
       <!-- Users -->
       <section id="view-users" class="view hidden">
         <header class="page-head">
-          <div><h2>Utilisateurs</h2><p class="muted">Comptes de l'interface web. Tous ont les mêmes droits que l'administrateur.</p></div>
+          <div><h2>Users</h2><p class="muted">Web interface accounts. All have the same rights as the administrator.</p></div>
           <div class="head-actions">
-            <button class="btn btn-primary" data-action="new-user" type="button">+ Nouvel utilisateur</button>
+            <button class="btn btn-primary" data-action="new-user" type="button">+ New user</button>
           </div>
         </header>
         <div class="card table-card">
           <table class="table">
-            <thead><tr><th>Utilisateur</th><th>Créé</th><th class="right">Actions</th></tr></thead>
+            <thead><tr><th>User</th><th>Created</th><th class="right">Actions</th></tr></thead>
             <tbody id="users-body"></tbody>
           </table>
         </div>
@@ -400,16 +407,16 @@
       <!-- Account -->
       <section id="view-account" class="view hidden">
         <header class="page-head">
-          <div><h2>Compte</h2><p class="muted">Changer le mot de passe administrateur</p></div>
+          <div><h2>Account</h2><p class="muted">Change your password</p></div>
         </header>
         <form id="password-form" class="card form-grid narrow">
-          <label class="span-2">Mot de passe actuel<input name="current" type="password" autocomplete="current-password" required></label>
-          <label class="span-2">Nouveau mot de passe (12 caractères min.)<input name="new" type="password" autocomplete="new-password" minlength="12" required></label>
-          <label class="span-2">Confirmer<input name="confirm" type="password" autocomplete="new-password" minlength="12" required></label>
-          <label class="span-2">Code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" required></label>
+          <label class="span-2">Current password<input name="current" type="password" autocomplete="current-password" required></label>
+          <label class="span-2">New password (12 characters min.)<input name="new" type="password" autocomplete="new-password" minlength="12" required></label>
+          <label class="span-2">Confirm<input name="confirm" type="password" autocomplete="new-password" minlength="12" required></label>
+          <label class="span-2">Authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" required></label>
           <p id="password-error" class="form-error span-2" role="alert"></p>
-          <div class="span-2 right"><button class="btn btn-primary" type="submit">Mettre à jour</button></div>
-          <p class="muted span-2">Téléphone perdu ? Sur le serveur : <code>sudo cursus reset-admin</code></p>
+          <div class="span-2 right"><button class="btn btn-primary" type="submit">Change password</button></div>
+          <p class="muted span-2">Lost your phone? On the server: <code>sudo cursus reset-admin</code></p>
         </form>
       </section>
     </main>
@@ -420,50 +427,50 @@
   <dialog id="client-dialog" class="modal">
     <form id="client-form" method="dialog">
       <header class="modal-head">
-        <h3 id="client-dialog-title">Nouveau client</h3>
+        <h3 id="client-dialog-title">New client</h3>
         <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
       </header>
-      <label>Nom<input name="name" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" placeholder="marc-laptop" required></label>
+      <label>Name<input name="name" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" placeholder="marc-laptop" required></label>
       <label class="create-only" id="client-iface-row">Interface<select name="interface"></select></label>
       <fieldset class="segmented">
         <legend>Tunnel</legend>
-        <label><input type="radio" name="mode" value="full" checked><span>Complet<small>Tout le trafic passe par le VPN</small></span></label>
-        <label><input type="radio" name="mode" value="split"><span>Partiel<small>Seulement les réseaux choisis</small></span></label>
+        <label><input type="radio" name="mode" value="full" checked><span>Full<small>All traffic goes through the VPN</small></span></label>
+        <label><input type="radio" name="mode" value="split"><span>Split<small>Only the chosen networks</small></span></label>
       </fieldset>
       <label class="check full-only"><input type="checkbox" name="exclude_private">
-        Laisser les réseaux locaux hors du tunnel <span class="muted">(imprimante, box… restent accessibles)</span></label>
+        Keep local networks out of the tunnel <span class="muted">(printer, home router… stay reachable)</span></label>
       <div id="split-box" class="hidden">
-        <p class="label" id="split-label">Réseaux</p>
+        <p class="label" id="split-label">Networks</p>
         <div id="preset-chips" class="chips"></div>
-        <label>Autres réseaux (séparés par des virgules)<input name="custom_networks" class="mono" placeholder="10.20.0.0/16"></label>
+        <label>Other networks (comma separated)<input name="custom_networks" class="mono" placeholder="10.20.0.0/16"></label>
       </div>
       <label class="check split-only"><input type="checkbox" name="restrict">
-        Imposer ces réseaux côté serveur <span class="muted">(le reste est bloqué, même si le .conf est modifié)</span></label>
-      <label>DNS et domaines de recherche (vide = aucun)<input name="dns" class="mono" placeholder="192.168.0.254, maison.lan"></label>
-      <label class="check"><input type="checkbox" name="preshared_key" checked> Clé pré-partagée (recommandé)</label>
-      <label class="check edit-only"><input type="checkbox" name="enabled" checked> Client actif</label>
+        Enforce these networks on the server <span class="muted">(everything else is blocked, even if the .conf is edited)</span></label>
+      <label>DNS and search domains (empty = none)<input name="dns" class="mono" placeholder="192.168.0.254, home.lan"></label>
+      <label class="check"><input type="checkbox" name="preshared_key" checked> Preshared key (recommended)</label>
+      <label class="check edit-only"><input type="checkbox" name="enabled" checked> Client enabled</label>
       <details class="advanced">
-        <summary>Options avancées WireGuard</summary>
+        <summary>Advanced WireGuard options</summary>
         <div class="form-grid inner">
-          <label class="span-2">Description<input name="description" maxlength="200" placeholder="Téléphone de Marc"></label>
-          <label>IP fixe dans le VPN (vide = automatique)<input name="ip" class="mono" placeholder="10.0.0.50"></label>
-          <label>Expire le (vide = jamais)<input name="expires_at" type="date"></label>
-          <label class="span-2">Réseaux derrière ce client (site à site)
+          <label class="span-2">Description<input name="description" maxlength="200" placeholder="Marc's phone"></label>
+          <label>Fixed VPN IP (empty = automatic)<input name="ip" class="mono" placeholder="10.0.0.50"></label>
+          <label>Expires on (empty = never)<input name="expires_at" type="date"></label>
+          <label class="span-2">Networks behind this client (site to site)
             <input name="routed_networks" class="mono" placeholder="192.168.50.0/24">
-            <span class="hint">Ce client est un routeur : le serveur lui envoie le trafic de ces réseaux.</span></label>
-          <label class="span-2">Clé publique générée sur l'appareil (optionnel)
-            <input name="public_key" class="mono" placeholder="44 caractères base64" autocomplete="off">
-            <span class="hint">La clé privée ne quitte jamais l'appareil ; le fichier .conf contiendra un emplacement à compléter.</span></label>
-          <label>Keepalive en secondes (vide = serveur, 0 = off)<input name="keepalive" type="number" min="0" max="3600"></label>
-          <label>MTU (vide = serveur)<input name="mtu" type="number" min="1280" max="9000"></label>
-          <label class="span-2">Point d'accès pour ce client (vide = serveur)<input name="endpoint" class="mono" placeholder="192.168.60.121"></label>
-          <label>Keepalive envoyé par le serveur (s)<input name="server_keepalive" type="number" min="0" max="3600" placeholder="aucun">
-            <span class="hint">Garde ouvert le NAT d'un site distant.</span></label>
-          <label>Port d'écoute fixe du client<input name="listen_port" type="number" min="1" max="65535" placeholder="aléatoire"></label>
-          <p class="span-2 label">Options exécutées sur l'appareil du client (wg-quick)</p>
-          <label>Table de routage (Table)<input name="table" class="mono" placeholder="auto (off, 1234, nom)"></label>
-          <label>Marque de paquets (FwMark)<input name="fwmark" class="mono" placeholder="off, 51820 ou 0xca6c"></label>
-          <label class="span-2">PreUp<input name="pre_up" class="mono" maxlength="500" placeholder="commande lancée avant l'activation"></label>
+            <span class="hint">This client is a router: the server sends it the traffic for these networks.</span></label>
+          <label class="span-2">Public key generated on the device (optional)
+            <input name="public_key" class="mono" placeholder="44 base64 characters" autocomplete="off">
+            <span class="hint">The private key never leaves the device; the .conf file will have a placeholder to fill in.</span></label>
+          <label>Keepalive in seconds (empty = server, 0 = off)<input name="keepalive" type="number" min="0" max="3600"></label>
+          <label>MTU (empty = server)<input name="mtu" type="number" min="1280" max="9000"></label>
+          <label class="span-2">Endpoint for this client (empty = server)<input name="endpoint" class="mono" placeholder="192.168.60.121"></label>
+          <label>Keepalive sent by the server (s)<input name="server_keepalive" type="number" min="0" max="3600" placeholder="none">
+            <span class="hint">Keeps the NAT of a remote site open.</span></label>
+          <label>Fixed client listen port<input name="listen_port" type="number" min="1" max="65535" placeholder="random"></label>
+          <p class="span-2 label">Options run on the client device (wg-quick)</p>
+          <label>Routing table (Table)<input name="table" class="mono" placeholder="auto (off, 1234, name)"></label>
+          <label>Packet mark (FwMark)<input name="fwmark" class="mono" placeholder="off, 51820 or 0xca6c"></label>
+          <label class="span-2">PreUp<input name="pre_up" class="mono" maxlength="500" placeholder="command run before bringing the tunnel up"></label>
           <label class="span-2">PostUp<input name="post_up" class="mono" maxlength="500" placeholder="iptables -A FORWARD -i %i -j ACCEPT"></label>
           <label class="span-2">PreDown<input name="pre_down" class="mono" maxlength="500"></label>
           <label class="span-2">PostDown<input name="post_down" class="mono" maxlength="500" placeholder="iptables -D FORWARD -i %i -j ACCEPT"></label>
@@ -471,8 +478,8 @@
       </details>
       <p id="client-error" class="form-error" role="alert"></p>
       <footer class="modal-foot">
-        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
-        <button type="submit" class="btn btn-primary" id="client-submit">Créer</button>
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="client-submit">Create</button>
       </footer>
     </form>
   </dialog>
@@ -484,13 +491,13 @@
       <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
     </header>
     <div class="config-body">
-      <div class="qr" id="config-qr-box"><img id="config-qr" alt="QR code de configuration" width="280" height="280"></div>
-      <div class="callout hidden" id="config-nokey">La clé privée de ce client a été générée sur l'appareil :
-        pas de QR code. Complétez la ligne <code>PrivateKey</code> sur l'appareil lui-même.</div>
+      <div class="qr" id="config-qr-box"><img id="config-qr" alt="Configuration QR code" width="280" height="280"></div>
+      <div class="callout hidden" id="config-nokey">The private key of this client was generated on the device,
+        so there is no QR code. Fill in the <code>PrivateKey</code> line on the device itself.</div>
       <div class="config-side">
-        <p class="muted">Scannez avec l'application WireGuard (mobile) ou téléchargez le fichier.
-          Il contient la clé privée du client : ne le partagez pas.</p>
-        <a id="config-download" class="btn btn-primary btn-block" download>Télécharger le .conf</a>
+        <p class="muted">Scan it with the WireGuard app (mobile) or download the file.
+          It contains the client's private key: do not share it.</p>
+        <a id="config-download" class="btn btn-primary btn-block" download>Download the .conf</a>
         <pre id="config-text" class="mono conf"></pre>
       </div>
     </div>
@@ -498,11 +505,11 @@
 
   <!-- Confirm -->
   <dialog id="confirm-dialog" class="modal modal-sm">
-    <h3 id="confirm-title">Confirmer</h3>
+    <h3 id="confirm-title">Confirm</h3>
     <p id="confirm-text" class="muted"></p>
     <footer class="modal-foot">
-      <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
-      <button type="button" class="btn btn-danger" id="confirm-ok">Confirmer</button>
+      <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+      <button type="button" class="btn btn-danger" id="confirm-ok">Confirm</button>
     </footer>
   </dialog>
 
@@ -510,17 +517,17 @@
   <dialog id="user-dialog" class="modal modal-sm">
     <form id="user-form" method="dialog">
       <header class="modal-head">
-        <h3>Nouvel utilisateur</h3>
+        <h3>New user</h3>
         <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
       </header>
-      <label>Nom d'utilisateur<input name="username" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" autocomplete="off" required></label>
-      <label>Mot de passe (12 caractères min.)<input name="password" type="password" minlength="12" autocomplete="new-password" required></label>
-      <label>Confirmer<input name="confirm" type="password" minlength="12" autocomplete="new-password" required></label>
-      <label>Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <label>Username<input name="username" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" autocomplete="off" required></label>
+      <label>Password (12 characters min.)<input name="password" type="password" minlength="12" autocomplete="new-password" required></label>
+      <label>Confirm<input name="confirm" type="password" minlength="12" autocomplete="new-password" required></label>
+      <label>Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
       <p id="user-error" class="form-error" role="alert"></p>
       <footer class="modal-foot">
-        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
-        <button type="submit" class="btn btn-primary">Créer</button>
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create</button>
       </footer>
     </form>
   </dialog>
@@ -528,18 +535,18 @@
   <!-- 2FA enrollment of a new / reset user -->
   <dialog id="enroll-dialog" class="modal">
     <header class="modal-head">
-      <h3 id="enroll-title">Double authentification</h3>
+      <h3 id="enroll-title">Two-factor authentication</h3>
       <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
     </header>
     <div class="config-body">
-      <div class="qr"><img id="enroll-qr" alt="QR code d'authentification" width="220" height="220"></div>
+      <div class="qr"><img id="enroll-qr" alt="Authentication QR code" width="220" height="220"></div>
       <div class="config-side">
-        <p><strong id="enroll-user"></strong> doit scanner ce QR code avec son application d'authentification
-          (Aegis, Google Authenticator…) avant sa première connexion.</p>
-        <p class="muted">Ou saisir cette clé manuellement :</p>
+        <p><strong id="enroll-user"></strong> must scan this QR code with an authenticator app
+          (Aegis, Google Authenticator…) before signing in for the first time.</p>
+        <p class="muted">Or type this key by hand:</p>
         <div class="callout"><div class="row"><code id="enroll-secret" class="mono"></code>
-          <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="enroll-secret" type="button">Copier</button></div></div>
-        <p class="callout warn">Ce QR code ne sera plus affiché. Fermez cette fenêtre une fois scanné.</p>
+          <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="enroll-secret" type="button">Copy</button></div></div>
+        <p class="callout warn">This QR code will not be shown again. Close this window once it is scanned.</p>
       </div>
     </div>
   </dialog>
@@ -547,30 +554,77 @@
   <!-- Cluster secret, shown once -->
   <dialog id="secret-dialog" class="modal modal-sm">
     <header class="modal-head">
-      <h3>Secret partagé</h3>
+      <h3>Shared secret</h3>
       <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
     </header>
-    <p class="muted">Collez ce secret sur le serveur secondaire (« Rejoindre en secondaire »). Il chiffre et authentifie la synchronisation : gardez-le privé.</p>
+    <p class="muted">Paste this secret on the secondary server (“Join as secondary”). It encrypts and authenticates the sync: keep it private.</p>
     <div class="callout"><div class="row"><code id="cluster-secret" class="mono"></code>
-      <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="cluster-secret" type="button">Copier</button></div></div>
+      <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="cluster-secret" type="button">Copy</button></div></div>
   </dialog>
 
   <!-- New interface -->
   <dialog id="iface-dialog" class="modal modal-sm">
     <form id="iface-form" method="dialog">
       <header class="modal-head">
-        <h3>Nouvelle interface</h3>
+        <h3>New interface</h3>
         <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
       </header>
-      <p class="muted">Nouvelle paire de clés ; point d'accès, DNS et pare-feu repris de la première interface.</p>
-      <label>Nom<input name="name" class="mono" pattern="[a-z][a-z0-9]{0,11}" maxlength="12" required></label>
-      <label>Port UDP<input name="listen_port" type="number" min="1" max="65535" required></label>
-      <label>Réseau VPN<input name="vpn_cidr" class="mono" required></label>
-      <label>Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <p class="muted">New key pair; endpoint, DNS and firewall are copied from the first interface.</p>
+      <label>Name<input name="name" class="mono" pattern="[a-z][a-z0-9]{0,11}" maxlength="12" required></label>
+      <label>UDP port<input name="listen_port" type="number" min="1" max="65535" required></label>
+      <label>VPN network<input name="vpn_cidr" class="mono" required></label>
+      <label>Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
       <p id="iface-error" class="form-error" role="alert"></p>
       <footer class="modal-foot">
-        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
-        <button type="submit" class="btn btn-primary">Créer</button>
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Export an interface -->
+  <dialog id="export-dialog" class="modal modal-sm">
+    <form id="export-form" method="dialog">
+      <header class="modal-head">
+        <h3 id="export-title">Export</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+      </header>
+      <p class="muted">The file contains the server keys, the settings and every client with its keys. It is encrypted with the passphrase below, which you will need to import it.</p>
+      <label>Passphrase (12 characters min.)<input name="passphrase" type="password" minlength="12" autocomplete="new-password" required></label>
+      <label>Confirm<input name="confirm" type="password" minlength="12" autocomplete="new-password" required></label>
+      <label>Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <p id="export-error" class="form-error" role="alert"></p>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Download</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Import an interface -->
+  <dialog id="import-dialog" class="modal modal-sm">
+    <form id="import-form" method="dialog">
+      <header class="modal-head">
+        <h3>Import an interface</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+      </header>
+      <label>Export file<input name="file" type="file" accept=".json,application/json" required></label>
+      <p id="import-info" class="muted hidden"></p>
+      <label>Passphrase<input name="passphrase" type="password" autocomplete="off" required></label>
+      <details>
+        <summary>Change on this server</summary>
+        <div class="form-grid inner">
+          <label>Name (empty = same)<input name="name" class="mono" pattern="[a-z][a-z0-9]{0,11}" maxlength="12"></label>
+          <label>UDP port (empty = same)<input name="listen_port" type="number" min="1" max="65535"></label>
+          <label class="span-2">Public endpoint (empty = same)<input name="endpoint" class="mono"></label>
+        </div>
+        <p class="hint">Clients keep their keys and IPs. Changing the port or the endpoint means sending them a new configuration.</p>
+      </details>
+      <label>Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <p id="import-error" class="form-error" role="alert"></p>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Import</button>
       </footer>
     </form>
   </dialog>
@@ -578,33 +632,33 @@
   <!-- Ask the current user's 2FA code -->
   <dialog id="code-dialog" class="modal modal-sm">
     <form id="code-form" method="dialog">
-      <h3 id="code-title">Confirmer</h3>
+      <h3 id="code-title">Confirm</h3>
       <p id="code-text" class="muted"></p>
-      <label>Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <label>Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
       <p id="code-error" class="form-error" role="alert"></p>
       <footer class="modal-foot">
-        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
-        <button type="submit" class="btn btn-danger" id="code-ok">Confirmer</button>
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+        <button type="submit" class="btn btn-danger" id="code-ok">Confirm</button>
       </footer>
     </form>
   </dialog>
 
   <!-- Update -->
   <dialog id="update-dialog" class="modal modal-sm">
-    <h3>Mettre à jour Cursus</h3>
+    <h3>Update Cursus</h3>
     <div id="update-ask">
-      <p class="spaced">Version actuelle <strong id="upd-current" class="mono"></strong> → nouvelle version <strong id="upd-latest" class="mono"></strong></p>
-      <p class="muted spaced">Le binaire est téléchargé depuis les releases GitHub du projet, sa somme SHA-256 est vérifiée, puis le service redémarre. Les tunnels VPN restent actifs pendant la mise à jour ; vous devrez simplement vous reconnecter.</p>
-      <p class="spaced"><a id="upd-notes" target="_blank" rel="noopener noreferrer">Voir les notes de version</a></p>
+      <p class="spaced">Current version <strong id="upd-current" class="mono"></strong> → new version <strong id="upd-latest" class="mono"></strong></p>
+      <p class="muted spaced">The binary is downloaded from the project's GitHub releases, its SHA-256 checksum is verified, then the service restarts. VPN tunnels stay up during the update; you will just need to sign in again.</p>
+      <p class="spaced"><a id="upd-notes" target="_blank" rel="noopener noreferrer">Read the release notes</a></p>
       <p id="update-error" class="form-error spaced" role="alert"></p>
       <footer class="modal-foot">
-        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
-        <button type="button" class="btn btn-primary" id="update-go">Mettre à jour</button>
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+        <button type="button" class="btn btn-primary" id="update-go">Update</button>
       </footer>
     </div>
     <div id="update-progress" class="update-progress hidden">
       <div class="spinner" aria-hidden="true"></div>
-      <p id="update-step">Téléchargement et vérification…</p>
+      <p id="update-step">Downloading and verifying…</p>
     </div>
   </dialog>
 

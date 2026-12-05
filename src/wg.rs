@@ -1,7 +1,6 @@
 //! WireGuard keys, configuration rendering and runtime statistics.
 
 use crate::state::{Net, Peer};
-#[cfg(test)]
 use anyhow::{bail, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -31,7 +30,6 @@ pub fn generate_keypair() -> KeyPair {
     }
 }
 
-#[cfg(test)]
 pub fn public_from_private(private_b64: &str) -> Result<String> {
     let raw = B64.decode(private_b64.trim())?;
     let Ok(bytes) = <[u8; 32]>::try_from(raw.as_slice()) else {

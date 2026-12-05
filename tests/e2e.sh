@@ -333,6 +333,16 @@ src="$(ip netns exec client curl -s --max-time 5 --interface 10.1.0.2 http://192
 echo "LAN host saw through wg1: ${src:-nothing}"
 [ "$src" = "10.1.0.2" ] || fail "routed through wg1: expected 10.1.0.2, got '$src'"
 [ "$(seen_by_lan)" = "10.0.0.2" ] || fail "wg0 client broken by wg1"
+# Keep a copy of wg1 for the import test below.
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d '{"passphrase":"e2e export passphrase","code":"000000"}' "$API/api/interfaces/wg1/export")
+[ "$code" = 403 ] || fail "export without the right 2FA code ($code)"
+"${C[@]}" -f -d "{\"passphrase\":\"e2e export passphrase\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$API/api/interfaces/wg1/export" >"$WORK/wg1-export.json" || fail "export refused"
+grep -q '"format":"cursus-interface"' "$WORK/wg1-export.json" || fail "export: $(head -c 200 "$WORK/wg1-export.json")"
+BOB_PRIV="$(sed -n 's/^PrivateKey = //p' "$WORK/bob.conf")"
+if grep -qF "$BOB_PRIV" "$WORK/wg1-export.json" || grep -q bob-lab "$WORK/wg1-export.json"; then
+  fail "export file is not encrypted"
+fi
 code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wg1")
 [ "$code" = 400 ] || fail "interface with clients deleted ($code)"
 "${C[@]}" -f -X DELETE "$API/api/peers/bob-lab" -o /dev/null
@@ -340,9 +350,32 @@ code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oath
 [ "$code" = 204 ] || fail "empty interface not deleted ($code)"
 if ip link show wg1 >/dev/null 2>&1; then fail "wg1 still exists"; fi
 if iptables -S 2>/dev/null | grep -q CURSUS-FWD-wg1; then fail "wg1 firewall chain left behind"; fi
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "wg0 broken after deleting wg1"
+
+step "Interface import: wg1 comes back with its keys and clients"
+import_wg1() {
+  "${C[@]}" -o "$WORK/import.out" -w '%{http_code}' \
+    -d "{\"bundle\":$(cat "$WORK/wg1-export.json"),\"passphrase\":\"$1\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+    "$API/api/interfaces/import"
+}
+code=$(import_wg1 "not the passphrase")
+[ "$code" = 400 ] || fail "wrong passphrase accepted ($code)"
+code=$(import_wg1 "e2e export passphrase")
+[ "$code" = 201 ] || fail "import failed ($code): $(cat "$WORK/import.out")"
+[ "$(wg show wg1 listen-port)" = 51821 ] || fail "imported wg1 does not listen on 51821"
+wg show wg1 peers | grep -qF "$BOB_PUB" || fail "imported client not loaded in wg1"
+# The client still uses the configuration made before the export.
+src="$(ip netns exec client curl -s --max-time 5 --interface 10.1.0.2 http://192.168.100.2:8000/ || true)"
+echo "LAN host saw through the imported wg1: ${src:-nothing}"
+[ "$src" = "10.1.0.2" ] || fail "client of the imported wg1: expected 10.1.0.2, got '$src'"
+code=$(import_wg1 "e2e export passphrase")
+[ "$code" = 400 ] || fail "same interface imported twice ($code)"
+"${C[@]}" -f -X DELETE "$API/api/peers/bob-lab" -o /dev/null
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wg1")
+[ "$code" = 204 ] || fail "imported interface not deleted ($code)"
 ip -n client link del wgc2
 ip -n client rule del from 10.1.0.2 table 101
-[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "wg0 broken after deleting wg1"
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "wg0 broken after the import test"
 
 step "Disable then revoke: client loses access"
 "${C[@]}" -f -X PATCH -d '{"enabled":false}' "$API/api/peers/alice" >/dev/null

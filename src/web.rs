@@ -5,6 +5,7 @@ use crate::cluster;
 use crate::metrics;
 use crate::state::{self, Peer, State, TunnelMode};
 use crate::system::{self, ApplyReport, Sys};
+use crate::transfer;
 use crate::update::{self, UpdateInfo};
 use crate::wg;
 use anyhow::{bail, Context, Result};
@@ -29,6 +30,7 @@ const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
 const LOGO_SVG: &str = include_str!("../web/logo.svg");
 const THEME_JS: &str = include_str!("../web/theme.js");
+const I18N_JS: &str = include_str!("../web/i18n.js");
 const COOKIE: &str = "cursus_session";
 const ONLINE_WINDOW: u64 = 180;
 
@@ -93,6 +95,10 @@ pub fn router(app: Shared) -> Router {
             get(|| async { asset("text/javascript; charset=utf-8", THEME_JS) }),
         )
         .route(
+            "/i18n.js",
+            get(|| async { asset("text/javascript; charset=utf-8", I18N_JS) }),
+        )
+        .route(
             "/logo.svg",
             get(|| async { asset("image/svg+xml", LOGO_SVG) }),
         )
@@ -119,6 +125,11 @@ pub fn router(app: Shared) -> Router {
         .route(
             "/api/interfaces/{iface}",
             axum::routing::delete(delete_interface),
+        )
+        .route("/api/interfaces/{iface}/export", post(export_interface))
+        .route(
+            "/api/interfaces/import",
+            post(import_interface).layer(axum::extract::DefaultBodyLimit::max(32 << 20)),
         )
         .route("/api/account/password", post(change_password))
         .route("/api/users", get(list_users).post(create_user))
@@ -1730,6 +1741,217 @@ async fn delete_interface(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// --- Handlers: interface export / import ----------------------------------------------------
+
+#[derive(Deserialize)]
+struct ExportReq {
+    code: String,
+    passphrase: String,
+}
+
+async fn export_interface(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(iface): UrlPath<String>,
+    Json(req): Json<ExportReq>,
+) -> ApiResult<Response> {
+    let me = guard(&app, &method, &headers).await?;
+    transfer::check_passphrase(&req.passphrase)?;
+    let net = app.state.lock().await.net(&iface).cloned().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("unknown interface {iface:?}"),
+        )
+    })?;
+    confirm_code(&app, &me, &req.code).await?;
+    let bundle =
+        tokio::task::block_in_place(|| transfer::export(&net, &req.passphrase, state::now()))?;
+    tracing::info!(by = %me, %iface, peers = net.peers.len(), "interface exported");
+    let disposition = format!("attachment; filename=\"cursus-{iface}.json\"");
+    Ok(([(header::CONTENT_DISPOSITION, disposition)], Json(bundle)).into_response())
+}
+
+#[derive(Deserialize)]
+struct ImportReq {
+    code: String,
+    passphrase: String,
+    bundle: transfer::Bundle,
+    /// Optional overrides for the new server.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    listen_port: Option<u16>,
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+/// Overrides applied to an imported interface.
+#[derive(Default)]
+pub struct ImportOptions {
+    pub name: Option<String>,
+    pub listen_port: Option<u16>,
+    pub endpoint: Option<String>,
+}
+
+fn non_empty(s: &Option<String>) -> Option<String> {
+    s.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Check an imported interface field by field, as if it had been typed in
+/// this server's interface, and against what this server already has.
+pub fn import_net(st: &State, src: &state::Net, o: &ImportOptions) -> Result<state::Net> {
+    let name = non_empty(&o.name).unwrap_or_else(|| src.name().to_string());
+    state::validate_iface_name(&name)?;
+    if st.net(&name).is_some() {
+        bail!("interface {name} already exists on this server: choose another name");
+    }
+    let public =
+        wg::public_from_private(&src.server_private_key).context("invalid server private key")?;
+    if public != src.server_public_key.trim() {
+        bail!("the server key pair of the file does not match");
+    }
+    if let Some(n) = st.nets.iter().find(|n| n.server_public_key == public) {
+        bail!(
+            "this interface is already here as {} (same server key)",
+            n.name()
+        );
+    }
+    let s = &src.settings;
+    // An outgoing interface that does not exist here falls back to auto-detection.
+    let wan = if s.wan_interface.is_empty()
+        || std::path::Path::new("/sys/class/net")
+            .join(&s.wan_interface)
+            .exists()
+    {
+        s.wan_interface.clone()
+    } else {
+        String::new()
+    };
+    let mut net = state::Net::new(
+        src.server_private_key.clone(),
+        public,
+        state::Settings {
+            interface: name.clone(),
+            ..Default::default()
+        },
+    );
+    if s.keepalive > 3600 {
+        bail!("keepalive must be between 0 and 3600 seconds");
+    }
+    apply_net_settings(
+        &mut net,
+        SettingsInput {
+            endpoint: Some(non_empty(&o.endpoint).unwrap_or_else(|| s.endpoint.clone())),
+            listen_port: Some(o.listen_port.filter(|p| *p > 0).unwrap_or(s.listen_port)),
+            vpn_cidr: Some(s.vpn_cidr.to_string()),
+            nat: Some(s.nat),
+            firewall: Some(s.firewall.clone()),
+            wan_interface: Some(wan),
+            default_dns: Some(s.default_dns.clone()),
+            split_presets: Some(s.split_presets.iter().map(|n| n.to_string()).collect()),
+            mtu: Some(s.mtu),
+            keepalive: Some(s.keepalive),
+            client_isolation: Some(s.client_isolation),
+            lan_to_clients: Some(s.lan_to_clients),
+            ipv6: Some(s.ipv6),
+            vpn_cidr6: Some(s.vpn_cidr6.to_string()),
+            nat6: Some(s.nat6),
+            fwmark: Some(s.fwmark.map(|m| m.to_string()).unwrap_or_default()),
+        },
+    )?;
+    let mut probe = st.clone();
+    probe.nets.push(net);
+    check_no_conflict(&probe, &name)?;
+    let opt = |v: Option<u16>| Some(v.map(|n| n.to_string()).unwrap_or_default());
+    for p in &src.peers {
+        let ctx = || format!("client {:?}", p.name);
+        state::validate_peer_name(&p.name)?;
+        if probe.find_peer(&p.name).is_some() {
+            bail!("a client named {:?} already exists on this server", p.name);
+        }
+        if !p.private_key.is_empty()
+            && wg::public_from_private(&p.private_key).ok().as_deref() != Some(p.public_key.trim())
+        {
+            bail!("{}: its key pair does not match", ctx());
+        }
+        if let Some(psk) = &p.preshared_key {
+            wg::validate_public_key(psk)
+                .map_err(|_| anyhow::anyhow!("{}: invalid preshared key", ctx()))?;
+        }
+        let input = PeerInput {
+            mode: Some(p.mode),
+            split_networks: Some(p.split_networks.iter().map(|n| n.to_string()).collect()),
+            dns: Some(p.dns.clone()),
+            enabled: Some(p.enabled),
+            ip: Some(p.ip.to_string()),
+            public_key: Some(p.public_key.clone()),
+            description: Some(p.description.clone()),
+            exclude_private: Some(p.exclude_private),
+            routed_networks: Some(p.routed_networks.iter().map(|n| n.to_string()).collect()),
+            restrict: Some(p.restrict),
+            keepalive: opt(p.keepalive),
+            mtu: opt(p.mtu),
+            endpoint: Some(p.endpoint.clone().unwrap_or_default()),
+            expires_at: Some(p.expires_at.map(|t| t.to_string()).unwrap_or_default()),
+            listen_port: opt(p.listen_port),
+            table: Some(p.table.clone().unwrap_or_default()),
+            fwmark: Some(p.fwmark.clone().unwrap_or_default()),
+            pre_up: Some(p.pre_up.clone()),
+            post_up: Some(p.post_up.clone()),
+            pre_down: Some(p.pre_down.clone()),
+            post_down: Some(p.post_down.clone()),
+            server_keepalive: opt(p.server_keepalive),
+            ..Default::default()
+        };
+        let mut q = p.clone();
+        q.public_key = q.public_key.trim().to_string();
+        apply_peer_input(&probe, &name, &mut q, &input).with_context(ctx)?;
+        probe
+            .net_mut(&name)
+            .context("interface vanished")?
+            .peers
+            .push(q);
+    }
+    let net = probe.net(&name).cloned().context("interface vanished")?;
+    Ok(net)
+}
+
+async fn import_interface(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(req): Json<ImportReq>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let me = guard(&app, &method, &headers).await?;
+    ensure_writable(&*app.state.lock().await)?;
+    confirm_code(&app, &me, &req.code).await?;
+    let src = tokio::task::block_in_place(|| transfer::import(&req.bundle, &req.passphrase))?;
+    let opts = ImportOptions {
+        name: req.name,
+        listen_port: req.listen_port,
+        endpoint: req.endpoint,
+    };
+    let mut st = app.state.lock().await;
+    let net = import_net(&st, &src, &opts)?;
+    let (name, peers, port) = (
+        net.name().to_string(),
+        net.peers.len(),
+        net.settings.listen_port,
+    );
+    let mut new = st.clone();
+    new.nets.push(net);
+    commit(&app, &mut st, new).await?;
+    tracing::info!(by = %me, iface = %name, peers, "interface imported");
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "interface": name, "peers": peers, "listen_port": port })),
+    ))
+}
+
 fn apply_net_settings(net: &mut state::Net, i: SettingsInput) -> Result<()> {
     let s = &mut net.settings;
     if let Some(e) = i.endpoint {
@@ -2680,6 +2902,71 @@ mod tests {
     }
 
     #[test]
+    fn interface_import_is_checked_against_the_server() {
+        // Source server: wg0 with two clients.
+        let mut src = st();
+        for n in ["laptop", "phone"] {
+            let p = new_peer(&src, &named(n)).unwrap();
+            src.nets[0].peers.push(p);
+        }
+        src.nets[0].settings.endpoint = "vpn.example.net".into();
+        let exported = src.nets[0].clone();
+        let none = ImportOptions::default();
+
+        // Same name and same port on the target: refused, then accepted renamed.
+        let dst = st();
+        let err = import_net(&dst, &exported, &none).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        let renamed = ImportOptions {
+            name: Some("wg5".into()),
+            ..Default::default()
+        };
+        let err = import_net(&dst, &exported, &renamed).unwrap_err();
+        assert!(err.to_string().contains("UDP port"), "{err}");
+
+        // Free port and network: everything is kept (keys, IPs, endpoint).
+        let mut dst = st();
+        dst.nets[0].settings.listen_port = 51900;
+        dst.nets[0].settings.vpn_cidr = "10.9.0.0/24".parse().unwrap();
+        let net = import_net(&dst, &exported, &renamed).unwrap();
+        assert_eq!(net.name(), "wg5");
+        assert_eq!(net.server_public_key, exported.server_public_key);
+        assert_eq!(net.peers.len(), 2);
+        assert_eq!(net.peers[1].ip, exported.peers[1].ip);
+        assert_eq!(net.peers[1].private_key, exported.peers[1].private_key);
+        assert_eq!(net.settings.endpoint, "vpn.example.net");
+        let moved = ImportOptions {
+            name: Some("wg5".into()),
+            endpoint: Some("203.0.113.7".into()),
+            listen_port: Some(51999),
+        };
+        let net = import_net(&dst, &exported, &moved).unwrap();
+        assert_eq!(net.settings.endpoint, "203.0.113.7");
+        assert_eq!(net.settings.listen_port, 51999);
+
+        // Importing twice is refused (same server key, same client names).
+        let mut twice = dst.clone();
+        twice.nets.push(net);
+        let again = ImportOptions {
+            name: Some("wg6".into()),
+            listen_port: Some(51998),
+            ..Default::default()
+        };
+        assert!(import_net(&twice, &exported, &again).is_err());
+
+        // Tampered content is refused like typed input.
+        let mut bad = exported.clone();
+        bad.peers[0].post_up = "echo a\n[Peer]".into();
+        assert!(import_net(&dst, &bad, &renamed).is_err());
+        let mut bad = exported.clone();
+        bad.peers[0].private_key = wg::generate_keypair().private;
+        assert!(import_net(&dst, &bad, &renamed).is_err());
+        let mut bad = exported.clone();
+        bad.peers[1].ip = bad.peers[0].ip;
+        assert!(import_net(&dst, &bad, &renamed).is_err());
+    }
+
+    #[test]
     fn several_interfaces() {
         let mut s = st();
         let (name, port, cidr) = suggest_interface(&s);
@@ -2845,7 +3132,7 @@ mod tests {
                 mtu: Some("1380".into()),
                 endpoint: Some("192.168.60.121".into()),
                 expires_at: Some("4102444800".into()),
-                description: Some("Téléphone\nde Marc".into()),
+                description: Some("Marc's\nphone".into()),
                 ..named("phone")
             },
         )
@@ -2854,7 +3141,7 @@ mod tests {
         assert_eq!(p.public_key, device.public);
         assert!(!p.has_private_key());
         assert_eq!((p.keepalive, p.mtu), (Some(0), Some(1380)));
-        assert_eq!(p.description, "Téléphonede Marc");
+        assert_eq!(p.description, "Marc'sphone");
         s.nets[0].peers.push(p);
 
         fn bad_on(s: &State, input: PeerInput) -> bool {
