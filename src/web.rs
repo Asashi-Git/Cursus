@@ -98,6 +98,8 @@ pub fn router(app: Shared) -> Router {
         )
         .route("/api/health", get(health))
         .route("/api/login", post(login))
+        .route("/api/login/totp", post(login_totp))
+        .route("/api/login/forget-device", post(forget_device))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
         .route("/api/status", get(status))
@@ -246,32 +248,125 @@ async fn health() -> Json<serde_json::Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
-#[derive(Deserialize)]
-struct LoginReq {
-    username: String,
-    password: String,
-    code: String,
+const TRUST_COOKIE: &str = "cursus_trust";
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_string())
 }
 
-async fn login(
-    AxState(app): AxState<Shared>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(req): Json<LoginReq>,
-) -> ApiResult<Response> {
+fn trust_cookie_header(app: &App, value: &str, max_age: u64) -> HeaderValue {
+    let secure = if app.secure_cookie { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{TRUST_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
+    ))
+    .expect("cookie header is ASCII")
+}
+
+fn require_cursus_header(headers: &HeaderMap) -> ApiResult<()> {
     if headers.get("x-cursus").map(|v| v.as_bytes()) != Some(b"1") {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "missing X-Cursus header",
         ));
     }
-    let ip: IpAddr = addr.ip();
+    Ok(())
+}
+
+async fn check_lockout(app: &App, ip: IpAddr) -> ApiResult<()> {
     if let Some(wait) = app.sessions.lock().await.locked(ip) {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             format!("too many attempts, retry in {wait}s"),
         ));
     }
+    Ok(())
+}
+
+/// Username of a valid "trusted device" cookie, if any.
+async fn trusted_user(app: &App, headers: &HeaderMap) -> Option<String> {
+    let cookie = cookie_value(headers, TRUST_COOKIE)?;
+    let st = app.state.lock().await;
+    auth::verify_trust(&st.cookie_key, &cookie, state::now(), |u| {
+        st.user(u)
+            .map(|a| auth::credential_fingerprint(&a.password_hash, &a.totp_secret))
+    })
+}
+
+/// Open a session; optionally remember this device for `remember` hours.
+async fn open_session(
+    app: &App,
+    ip: IpAddr,
+    username: &str,
+    remember: Option<u64>,
+) -> ApiResult<Response> {
+    let token = {
+        let mut sessions = app.sessions.lock().await;
+        sessions.record_success(ip);
+        sessions.create(username)
+    };
+    let mut res = Json(json!({ "username": username })).into_response();
+    res.headers_mut().append(
+        header::SET_COOKIE,
+        cookie_header(app, &token, auth::SESSION_MAX.as_secs()),
+    );
+    if let Some(hours) = remember {
+        let st = app.state.lock().await;
+        if let Some(u) = st.user(username) {
+            let fp = auth::credential_fingerprint(&u.password_hash, &u.totp_secret);
+            let expiry = state::now() + hours * 3600;
+            let value = auth::sign_trust(&st.cookie_key, username, expiry, &fp);
+            res.headers_mut().append(
+                header::SET_COOKIE,
+                trust_cookie_header(app, &value, hours * 3600),
+            );
+        }
+    }
+    tracing::info!(%ip, %username, remember_hours = ?remember, "logged in");
+    Ok(res)
+}
+
+fn parse_remember(hours: Option<u64>) -> ApiResult<Option<u64>> {
+    match hours {
+        None | Some(0) => Ok(None),
+        Some(h) if auth::TRUST_HOURS.contains(&h) => Ok(Some(h)),
+        Some(_) => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "remember must be 1, 3, 6 or 24 hours",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+    /// Optional: with a code the login is done in one step.
+    #[serde(default)]
+    code: Option<String>,
+    /// Hours during which this device skips the 2FA step (1, 3, 6, 24).
+    #[serde(default)]
+    remember_hours: Option<u64>,
+}
+
+/// Step 1: username and password. Answers either a session (trusted device,
+/// or code given) or a challenge for the 2FA step.
+async fn login(
+    AxState(app): AxState<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> ApiResult<Response> {
+    require_cursus_header(&headers)?;
+    let ip: IpAddr = addr.ip();
+    check_lockout(&app, ip).await?;
+    let remember = parse_remember(req.remember_hours)?;
     let user = app.state.lock().await.user(req.username.trim()).cloned();
     // Always run the (slow) hash check, even for an unknown username.
     let pw_hash = user
@@ -282,32 +377,100 @@ async fn login(
     let pw_ok = tokio::task::spawn_blocking(move || auth::verify_password(&pw, &pw_hash))
         .await
         .unwrap_or(false);
-    let step = user
-        .as_ref()
-        .and_then(|u| auth::verify_totp(&u.totp_secret, &req.code, state::now()));
-
-    let mut sessions = app.sessions.lock().await;
-    let ok = match (&user, step) {
-        (Some(u), Some(step)) if pw_ok => sessions.accept_totp_step(&u.username, step),
-        _ => false,
-    };
-    let Some(user) = user.filter(|_| ok) else {
-        sessions.record_failure(ip);
-        tracing::warn!(%ip, username = %req.username, "failed login");
+    let Some(user) = user.filter(|_| pw_ok) else {
+        app.sessions.lock().await.record_failure(ip);
+        tracing::warn!(%ip, username = %req.username, "failed login (password)");
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
-            "invalid username, password or code",
+            "invalid username or password",
         ));
     };
-    sessions.record_success(ip);
-    let token = sessions.create(&user.username);
-    tracing::info!(%ip, username = %user.username, "logged in");
-    let mut res = Json(json!({ "username": user.username })).into_response();
-    res.headers_mut().insert(
-        header::SET_COOKIE,
-        cookie_header(&app, &token, auth::SESSION_MAX.as_secs()),
-    );
+    // One-step login (code given with the password): CLI, scripts, tests.
+    if let Some(code) = req.code.as_deref().filter(|c| !c.trim().is_empty()) {
+        return verify_code_and_open(&app, ip, &user, code, remember).await;
+    }
+    // Trusted device: the 2FA step is skipped until the cookie expires.
+    if trusted_user(&app, &headers).await.as_deref() == Some(user.username.as_str()) {
+        return open_session(&app, ip, &user.username, None).await;
+    }
+    let challenge = app.sessions.lock().await.create_pending(&user.username, ip);
+    Ok(Json(json!({ "totp_required": true, "challenge": challenge })).into_response())
+}
+
+async fn verify_code_and_open(
+    app: &App,
+    ip: IpAddr,
+    user: &state::Admin,
+    code: &str,
+    remember: Option<u64>,
+) -> ApiResult<Response> {
+    let step = auth::verify_totp(&user.totp_secret, code, state::now());
+    let accepted = {
+        let mut sessions = app.sessions.lock().await;
+        let ok = step.is_some_and(|s| sessions.accept_totp_step(&user.username, s));
+        if !ok {
+            sessions.record_failure(ip);
+        }
+        ok
+    };
+    if !accepted {
+        tracing::warn!(%ip, username = %user.username, "failed login (2FA code)");
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "wrong or already used authentication code",
+        ));
+    }
+    open_session(app, ip, &user.username, remember).await
+}
+
+#[derive(Deserialize)]
+struct TotpReq {
+    challenge: String,
+    code: String,
+    #[serde(default)]
+    remember_hours: Option<u64>,
+}
+
+/// Step 2: the 2FA code for a challenge returned by step 1.
+async fn login_totp(
+    AxState(app): AxState<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<TotpReq>,
+) -> ApiResult<Response> {
+    require_cursus_header(&headers)?;
+    let ip: IpAddr = addr.ip();
+    check_lockout(&app, ip).await?;
+    let remember = parse_remember(req.remember_hours)?;
+    let username = app
+        .sessions
+        .lock()
+        .await
+        .pending_user(&req.challenge, ip)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "login expired: enter your password again",
+            )
+        })?;
+    let user = app
+        .state
+        .lock()
+        .await
+        .user(&username)
+        .cloned()
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "account no longer exists"))?;
+    let res = verify_code_and_open(&app, ip, &user, &req.code, remember).await?;
+    app.sessions.lock().await.finish_pending(&req.challenge);
     Ok(res)
+}
+
+/// Stop trusting this device: the next login asks for the 2FA code again.
+async fn forget_device(AxState(app): AxState<Shared>) -> Response {
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    res.headers_mut()
+        .insert(header::SET_COOKIE, trust_cookie_header(&app, "", 0));
+    res
 }
 
 async fn logout(AxState(app): AxState<Shared>, headers: HeaderMap) -> Response {
@@ -2259,11 +2422,14 @@ pub struct ServeOptions {
 }
 
 pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
-    let st = State::load(&state_path)?;
+    let mut st = State::load(&state_path)?;
     if st.users.is_empty() {
         bail!("no user account: run `cursus init` first");
     }
-    // Persist the migration of a legacy single-admin state file.
+    if st.cookie_key.is_empty() {
+        st.cookie_key = auth::random_token();
+    }
+    // Persist migrations (legacy layouts, new cookie key).
     st.save(&state_path)?;
     let sys = Sys::new(opts.dry_run);
     let mut report = None;

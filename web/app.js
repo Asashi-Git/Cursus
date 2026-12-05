@@ -82,6 +82,8 @@ function showLogin() {
   $$("dialog[open]").forEach((d) => d.close());
   $("#app").classList.add("hidden");
   $("#login").classList.remove("hidden");
+  loginChallenge = null;
+  showLoginStep("password");
   $("#login-form [name=username]").focus();
 }
 
@@ -97,26 +99,76 @@ async function showApp(username) {
   ui.timer = setInterval(refresh, 5000);
 }
 
+// Login in two steps: password, then the 2FA code (skipped on a trusted device).
+let loginChallenge = null;
+
+function showLoginStep(step) {
+  $("#login-form").classList.toggle("hidden", step !== "password");
+  $("#totp-form").classList.toggle("hidden", step !== "code");
+  if (step === "code") $("#totp-form [name=code]").focus();
+  else $("#login-form [name=password]").focus();
+}
+
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   $("#login-error").textContent = "";
   setBusy(f, true);
   try {
-    const r = await api("POST", "/api/login", {
-      username: f.username.value.trim(),
-      password: f.password.value,
-      code: f.code.value.trim(),
-    });
-    f.reset();
-    await showApp(r.username);
+    const username = f.username.value.trim();
+    const r = await api("POST", "/api/login", { username, password: f.password.value });
+    if (r.totp_required) {
+      loginChallenge = r.challenge;
+      $("#totp-user").textContent = username;
+      $("#totp-form").reset();
+      $("#totp-error").textContent = "";
+      showLoginStep("code");
+    } else {
+      f.reset();
+      await showApp(r.username);
+    }
   } catch (err) {
     $("#login-error").textContent = err.message;
-    f.code.value = "";
-    f.code.focus();
+    f.password.value = "";
+    f.password.focus();
   } finally {
     setBusy(f, false);
   }
+});
+
+$("#totp-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  $("#totp-error").textContent = "";
+  setBusy(f, true);
+  try {
+    const r = await api("POST", "/api/login/totp", {
+      challenge: loginChallenge,
+      code: f.code.value.trim(),
+      remember_hours: Number(f.remember.value) || 0,
+    });
+    loginChallenge = null;
+    $("#login-form").reset();
+    f.reset();
+    showLoginStep("password");
+    await showApp(r.username);
+  } catch (err) {
+    $("#totp-error").textContent = err.message;
+    f.code.value = "";
+    if (err.status === 401 && /expired|expir/i.test(err.message)) {
+      showLoginStep("password");
+      $("#login-error").textContent = "Session de connexion expirée : saisissez à nouveau votre mot de passe.";
+    } else {
+      f.code.focus();
+    }
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+// Submit as soon as the 6 digits are typed.
+$("#totp-form [name=code]").addEventListener("input", (e) => {
+  if (e.target.value.length === 6) e.target.form.requestSubmit();
 });
 
 // Keep only digits in every 2FA code field.
@@ -1324,6 +1376,13 @@ document.addEventListener("click", (e) => {
   switch (action) {
     case "logout": closeUserMenu(); logout(); break;
     case "toggle-theme": toggleTheme(); break;
+    case "login-back": loginChallenge = null; showLoginStep("password"); break;
+    case "forget-device":
+      closeUserMenu();
+      api("POST", "/api/login/forget-device")
+        .then(() => toast("Cet appareil n'est plus de confiance : le code sera redemandé à la prochaine connexion"))
+        .catch((err) => toast(err.message, true));
+      break;
     case "ha-sync-now":
     case "ha-promote":
     case "ha-demote":

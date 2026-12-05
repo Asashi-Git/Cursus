@@ -87,6 +87,27 @@ code=$(curl -sk -o /dev/null -w '%{http_code}' "$API/api/peers")
 "${C[@]}" -f -d "{\"username\":\"admin\",\"password\":\"$PASS\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/login" >/dev/null \
   || fail "valid login refused"
 
+step "Two-step login: password, then 2FA, then a trusted device"
+T=(curl -sk -b "$WORK/tjar" -c "$WORK/tjar" -H 'X-Cursus: 1' -H 'Content-Type: application/json')
+r="$("${T[@]}" -d "{\"username\":\"admin\",\"password\":\"$PASS\"}" "$API/api/login")"
+grep -q '"totp_required":true' <<<"$r" || fail "password alone opened a session: $r"
+CH="$(sed -n 's/.*"challenge":"\([^"]*\)".*/\1/p' <<<"$r")"
+code=$("${T[@]}" -o /dev/null -w '%{http_code}' "$API/api/peers")
+[ "$code" = 401 ] || fail "session opened before the 2FA step ($code)"
+# The code used for the first login cannot be replayed: wait for the next one.
+sleep $((31 - $(date +%s) % 30))
+"${T[@]}" -f -d "{\"challenge\":\"$CH\",\"code\":\"$(oathtool --totp -b "$SECRET")\",\"remember_hours\":1}" \
+  "$API/api/login/totp" >/dev/null || fail "2FA step refused"
+grep -q cursus_trust "$WORK/tjar" || fail "no trusted-device cookie"
+"${T[@]}" -f -X POST "$API/api/logout" -o /dev/null
+r="$("${T[@]}" -d "{\"username\":\"admin\",\"password\":\"$PASS\"}" "$API/api/login")"
+grep -q '"username":"admin"' <<<"$r" || fail "trusted device still asked for the code: $r"
+r="$("${T[@]}" -d '{"username":"admin","password":"wrong-password-1"}' "$API/api/login")"
+grep -q 'invalid username or password' <<<"$r" || fail "trusted device skipped the password: $r"
+"${T[@]}" -f -X POST "$API/api/login/forget-device" -o /dev/null
+r="$("${T[@]}" -d "{\"username\":\"admin\",\"password\":\"$PASS\"}" "$API/api/login")"
+grep -q '"totp_required":true' <<<"$r" || fail "forgotten device still trusted: $r"
+
 step "Metrics: first sample and validation"
 "${C[@]}" -f "$API/api/metrics?range=1h" >"$WORK/m1.json" || fail "metrics endpoint failed"
 grep -q '"points":\[\[' "$WORK/m1.json" || fail "no metrics sample: $(cat "$WORK/m1.json")"

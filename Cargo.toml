@@ -1,6 +1,6 @@
 [package]
 name = "cursus"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2021"
 description = "WireGuard server manager with a 2FA-protected web interface"
 license = "MIT"

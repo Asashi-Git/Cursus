@@ -31,12 +31,37 @@
       <label>Mot de passe
         <input name="password" type="password" autocomplete="current-password" required>
       </label>
+      <p id="login-error" class="form-error" role="alert"></p>
+      <button class="btn btn-primary btn-block" type="submit">Continuer</button>
+    </form>
+
+    <!-- Second step: 2FA code -->
+    <form id="totp-form" class="login-card hidden" autocomplete="off">
+      <div class="brand brand-lg">
+        <img src="/logo.svg" alt="" width="40" height="40">
+        <div>
+          <h1>Vérification en deux étapes</h1>
+          <p class="muted">Saisissez le code à 6 chiffres de votre application d'authentification pour <strong id="totp-user"></strong>.</p>
+        </div>
+      </div>
       <label>Code d'authentification
         <input name="code" class="otp" inputmode="numeric" autocomplete="one-time-code"
                pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
       </label>
-      <p id="login-error" class="form-error" role="alert"></p>
-      <button class="btn btn-primary btn-block" type="submit">Se connecter</button>
+      <fieldset class="remember">
+        <legend>Ne plus demander de code sur cet appareil pendant</legend>
+        <div class="range-picker" role="radiogroup">
+          <label><input type="radio" name="remember" value="0" checked><span>Non</span></label>
+          <label><input type="radio" name="remember" value="1"><span>1 h</span></label>
+          <label><input type="radio" name="remember" value="3"><span>3 h</span></label>
+          <label><input type="radio" name="remember" value="6"><span>6 h</span></label>
+          <label><input type="radio" name="remember" value="24"><span>24 h</span></label>
+        </div>
+        <p class="hint">Le mot de passe reste demandé. N'activez pas cette option sur un ordinateur partagé.</p>
+      </fieldset>
+      <p id="totp-error" class="form-error" role="alert"></p>
+      <button class="btn btn-primary btn-block" type="submit">Vérifier</button>
+      <button class="btn btn-ghost btn-block" type="button" data-action="login-back">Retour</button>
     </form>
   </main>
 
@@ -87,6 +112,8 @@
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>Mon compte</a>
             <a href="#users" role="menuitem" data-action="close-user-menu">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18.5 14.9c1.5.8 2.5 2.4 3 5.1"/></svg>Utilisateurs</a>
+            <button type="button" role="menuitem" data-action="forget-device">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Ne plus faire confiance à cet appareil</button>
             <button type="button" role="menuitem" data-action="logout">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M9 16l-4-4 4-4M5 12h11"/></svg>Déconnexion</button>
           </div>

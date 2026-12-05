@@ -114,7 +114,62 @@ pub fn random_token() -> String {
     hex::encode(bytes)
 }
 
+// --- Trusted devices (skip the 2FA step for a while) ---------------------------
+
+/// Durations offered to remember a device, in hours.
+pub const TRUST_HOURS: [u64; 4] = [1, 3, 6, 24];
+
+/// Changes whenever the password or the TOTP secret changes, which revokes
+/// every trusted device of the user.
+pub fn credential_fingerprint(password_hash: &str, totp_secret: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(format!("{password_hash}\n{totp_secret}").as_bytes());
+    hex::encode(&digest[..12])
+}
+
+fn trust_mac(key: &str, username: &str, expiry: u64, fingerprint: &str) -> String {
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(format!("cursus-trust-v1\n{username}\n{expiry}\n{fingerprint}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Cookie value `username.expiry.signature` (usernames hold no dots).
+pub fn sign_trust(key: &str, username: &str, expiry: u64, fingerprint: &str) -> String {
+    format!(
+        "{username}.{expiry}.{}",
+        trust_mac(key, username, expiry, fingerprint)
+    )
+}
+
+/// The username a valid, unexpired trust cookie was issued to.
+pub fn verify_trust(
+    key: &str,
+    cookie: &str,
+    now: u64,
+    fingerprint_of: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut parts = cookie.splitn(3, '.');
+    let (user, expiry, sig) = (parts.next()?, parts.next()?, parts.next()?);
+    let expiry: u64 = expiry.parse().ok()?;
+    if expiry <= now {
+        return None;
+    }
+    let fp = fingerprint_of(user)?;
+    let expected = trust_mac(key, user, expiry, &fp);
+    constant_time_eq(expected.as_bytes(), sig.as_bytes()).then(|| user.to_string())
+}
+
 // --- Sessions and throttling ------------------------------------------------------
+
+/// Password accepted, 2FA code still expected.
+pub const PENDING_TTL: Duration = Duration::from_secs(5 * 60);
+
+struct Pending {
+    username: String,
+    ip: IpAddr,
+    created: Instant,
+}
 
 struct Session {
     username: String,
@@ -134,9 +189,41 @@ pub struct Sessions {
     failures: HashMap<IpAddr, Failures>,
     /// Last TOTP step accepted per user, to reject code replay.
     totp_steps: HashMap<String, u64>,
+    /// Logins waiting for their 2FA code, by challenge token.
+    pending: HashMap<String, Pending>,
 }
 
 impl Sessions {
+    /// Remember that `username` gave the right password from `ip`.
+    pub fn create_pending(&mut self, username: &str, ip: IpAddr) -> String {
+        let now = Instant::now();
+        self.pending
+            .retain(|_, p| now.duration_since(p.created) < PENDING_TTL);
+        let token = random_token();
+        self.pending.insert(
+            token.clone(),
+            Pending {
+                username: username.to_string(),
+                ip,
+                created: now,
+            },
+        );
+        token
+    }
+
+    /// Username of a pending login, if the challenge is fresh and comes from
+    /// the same address (it stays usable until the code is right).
+    pub fn pending_user(&self, token: &str, ip: IpAddr) -> Option<String> {
+        self.pending
+            .get(token)
+            .filter(|p| p.ip == ip && p.created.elapsed() < PENDING_TTL)
+            .map(|p| p.username.clone())
+    }
+
+    pub fn finish_pending(&mut self, token: &str) {
+        self.pending.remove(token);
+    }
+
     pub fn create(&mut self, username: &str) -> String {
         self.prune();
         let token = random_token();
@@ -285,6 +372,51 @@ mod tests {
         assert!(s.validate(&t).is_none());
         s.revoke_user("bob");
         assert!(s.validate(&other).is_none());
+    }
+
+    #[test]
+    fn trusted_device_cookie() {
+        let key = "server-key";
+        let fp = credential_fingerprint("hash", "SECRET");
+        let lookup = |u: &str| (u == "alice").then(|| fp.clone());
+        let cookie = sign_trust(key, "alice", 2000, &fp);
+        assert_eq!(
+            verify_trust(key, &cookie, 1999, lookup).as_deref(),
+            Some("alice")
+        );
+        assert!(
+            verify_trust(key, &cookie, 2000, lookup).is_none(),
+            "expired"
+        );
+        assert!(
+            verify_trust("other-key", &cookie, 1000, lookup).is_none(),
+            "wrong key"
+        );
+        // Changing the password or the 2FA secret revokes the device.
+        let changed = credential_fingerprint("new-hash", "SECRET");
+        assert!(verify_trust(key, &cookie, 1000, |_| Some(changed.clone())).is_none());
+        assert!(
+            verify_trust(key, &cookie, 1000, |_| None).is_none(),
+            "deleted user"
+        );
+        // A tampered expiry or username fails the signature.
+        assert!(verify_trust(key, &cookie.replace(".2000.", ".9999."), 1000, lookup).is_none());
+        let bob = |u: &str| (u == "bob").then(|| fp.clone());
+        assert!(verify_trust(key, &cookie.replacen("alice", "bob", 1), 1000, bob).is_none());
+        assert!(verify_trust(key, "garbage", 1000, lookup).is_none());
+    }
+
+    #[test]
+    fn pending_logins_are_bound_to_ip() {
+        let mut s = Sessions::default();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        let t = s.create_pending("alice", ip);
+        assert_eq!(s.pending_user(&t, ip).as_deref(), Some("alice"));
+        assert!(s.pending_user(&t, other).is_none(), "other address");
+        assert!(s.pending_user("nope", ip).is_none());
+        s.finish_pending(&t);
+        assert!(s.pending_user(&t, ip).is_none(), "single use");
     }
 
     #[test]

@@ -355,6 +355,9 @@ pub struct State {
     /// High availability with another Cursus server (None = standalone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<crate::cluster::Cluster>,
+    /// Key signing the "trusted device" cookies (generated on first start).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cookie_key: String,
     // Single-interface layout of Cursus <= 0.7, moved into `nets` on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server_private_key: Option<String>,
@@ -434,6 +437,7 @@ impl State {
             users: Vec::new(),
             admin: None,
             cluster: None,
+            cookie_key: String::new(),
             server_private_key: None,
             server_public_key: None,
             settings: None,
