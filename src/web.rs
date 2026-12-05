@@ -100,6 +100,9 @@ pub fn router(app: Shared) -> Router {
         .route("/api/peers/{name}/rotate", post(rotate_peer))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/account/password", post(change_password))
+        .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{username}", axum::routing::delete(delete_user))
+        .route("/api/users/{username}/totp", post(reset_user_totp))
         .route("/api/update", get(get_update).post(run_update))
         .route("/api/update/check", post(check_update))
         .layer(middleware::from_fn(security_headers))
@@ -162,19 +165,46 @@ fn session_token(headers: &HeaderMap) -> Option<String> {
 
 /// Require a valid session; mutating requests also need the `X-Cursus`
 /// header, which browsers cannot send cross-site without CORS (CSRF guard).
-async fn guard(app: &App, method: &Method, headers: &HeaderMap) -> ApiResult<()> {
+/// Returns the logged-in username.
+async fn guard(app: &App, method: &Method, headers: &HeaderMap) -> ApiResult<String> {
     let token = session_token(headers)
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "not authenticated"))?;
-    if !app.sessions.lock().await.validate(&token) {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "session expired"));
-    }
+    let username = app
+        .sessions
+        .lock()
+        .await
+        .validate(&token)
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "session expired"))?;
     if method != Method::GET && headers.get("x-cursus").map(|v| v.as_bytes()) != Some(b"1") {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "missing X-Cursus header",
         ));
     }
-    Ok(())
+    Ok(username)
+}
+
+/// Hash checked for unknown usernames so that every login attempt costs the
+/// same time (no username enumeration through timing).
+fn dummy_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| auth::hash_password(&auth::random_token()).unwrap_or_default())
+}
+
+/// Check the current user's TOTP code for sensitive actions. The caller is
+/// already logged in, so the code that opened the session is accepted again
+/// (replay protection applies to logins).
+async fn confirm_code(app: &App, username: &str, code: &str) -> ApiResult<()> {
+    let secret = app
+        .state
+        .lock()
+        .await
+        .user(username)
+        .map(|u| u.totp_secret.clone())
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "account no longer exists"))?;
+    auth::verify_totp(&secret, code, state::now())
+        .map(|_| ())
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "wrong authentication code"))
 }
 
 fn cookie_header(app: &App, token: &str, max_age: u64) -> HeaderValue {
@@ -217,37 +247,37 @@ async fn login(
             format!("too many attempts, retry in {wait}s"),
         ));
     }
-    let admin = app.state.lock().await.admin.clone();
-    let Some(admin) = admin else {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no admin: run `cursus init`",
-        ));
-    };
-    // Always run the (slow) hash check, even for a wrong username.
-    let pw_hash = admin.password_hash.clone();
+    let user = app.state.lock().await.user(req.username.trim()).cloned();
+    // Always run the (slow) hash check, even for an unknown username.
+    let pw_hash = user
+        .as_ref()
+        .map(|u| u.password_hash.clone())
+        .unwrap_or_else(|| dummy_hash().to_string());
     let pw = req.password.clone();
     let pw_ok = tokio::task::spawn_blocking(move || auth::verify_password(&pw, &pw_hash))
         .await
         .unwrap_or(false);
-    let user_ok = req.username == admin.username;
-    let step = auth::verify_totp(&admin.totp_secret, &req.code, state::now());
+    let step = user
+        .as_ref()
+        .and_then(|u| auth::verify_totp(&u.totp_secret, &req.code, state::now()));
 
     let mut sessions = app.sessions.lock().await;
-    let fresh = step.is_some_and(|s| s > sessions.last_totp_step);
-    if !(pw_ok && user_ok && fresh) {
+    let ok = match (&user, step) {
+        (Some(u), Some(step)) if pw_ok => sessions.accept_totp_step(&u.username, step),
+        _ => false,
+    };
+    let Some(user) = user.filter(|_| ok) else {
         sessions.record_failure(ip);
-        tracing::warn!(%ip, "failed login");
+        tracing::warn!(%ip, username = %req.username, "failed login");
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid username, password or code",
         ));
-    }
-    sessions.last_totp_step = step.unwrap_or(0);
+    };
     sessions.record_success(ip);
-    let token = sessions.create();
-    tracing::info!(%ip, "admin logged in");
-    let mut res = Json(json!({ "username": admin.username })).into_response();
+    let token = sessions.create(&user.username);
+    tracing::info!(%ip, username = %user.username, "logged in");
+    let mut res = Json(json!({ "username": user.username })).into_response();
     res.headers_mut().insert(
         header::SET_COOKIE,
         cookie_header(&app, &token, auth::SESSION_MAX.as_secs()),
@@ -270,13 +300,7 @@ async fn me(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    guard(&app, &method, &headers).await?;
-    let st = app.state.lock().await;
-    let user = st
-        .admin
-        .as_ref()
-        .map(|a| a.username.clone())
-        .unwrap_or_default();
+    let user = guard(&app, &method, &headers).await?;
     Ok(Json(json!({ "username": user })))
 }
 
@@ -293,29 +317,200 @@ async fn change_password(
     headers: HeaderMap,
     Json(req): Json<PasswordReq>,
 ) -> ApiResult<StatusCode> {
-    guard(&app, &method, &headers).await?;
+    let username = guard(&app, &method, &headers).await?;
     auth::check_password_strength(&req.new)?;
-    let mut st = app.state.lock().await;
-    let admin = st
-        .admin
-        .clone()
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no admin"))?;
-    if !auth::verify_password(&req.current, &admin.password_hash)
-        || auth::verify_totp(&admin.totp_secret, &req.code, state::now()).is_none()
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "wrong password or code",
-        ));
+    let current_hash = app
+        .state
+        .lock()
+        .await
+        .user(&username)
+        .map(|u| u.password_hash.clone())
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "account no longer exists"))?;
+    if !auth::verify_password(&req.current, &current_hash) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "wrong password"));
     }
+    confirm_code(&app, &username, &req.code).await?;
+    let mut st = app.state.lock().await;
     let mut new = st.clone();
-    if let Some(a) = new.admin.as_mut() {
-        a.password_hash = auth::hash_password(&req.new)?;
+    if let Some(u) = new.user_mut(&username) {
+        u.password_hash = auth::hash_password(&req.new)?;
     }
     new.save(&app.state_path)?;
     *st = new;
-    app.sessions.lock().await.revoke_all();
+    app.sessions.lock().await.revoke_user(&username);
+    tracing::info!(%username, "password changed");
     Ok(StatusCode::NO_CONTENT)
+}
+
+// --- Handlers: users -------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct UserView {
+    username: String,
+    created_at: u64,
+    you: bool,
+}
+
+/// Secret to show once so the user can register it in an authenticator app.
+fn totp_enrollment(username: &str, secret: &str) -> serde_json::Value {
+    let url = auth::otpauth_url(secret, username);
+    let qr = qrcode::QrCode::new(url.as_bytes())
+        .map(|c| {
+            c.render::<qrcode::render::svg::Color>()
+                .min_dimensions(220, 220)
+                .build()
+        })
+        .unwrap_or_default();
+    json!({ "username": username, "totp_secret": secret, "otpauth_url": url, "qr_svg": qr })
+}
+
+async fn list_users(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<UserView>>> {
+    let me = guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await;
+    Ok(Json(
+        st.users
+            .iter()
+            .map(|u| UserView {
+                username: u.username.clone(),
+                created_at: u.created_at,
+                you: u.username == me,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewUserReq {
+    username: String,
+    password: String,
+    /// TOTP code of the user performing the action.
+    code: String,
+}
+
+async fn create_user(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(req): Json<NewUserReq>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let me = guard(&app, &method, &headers).await?;
+    let username = req.username.trim().to_string();
+    state::validate_peer_name(&username).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid username: 1-32 characters among letters, digits, '-' and '_'",
+        )
+    })?;
+    auth::check_password_strength(&req.password)?;
+    if app.state.lock().await.user(&username).is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("user {username:?} already exists"),
+        ));
+    }
+    confirm_code(&app, &me, &req.code).await?;
+    let password = req.password.clone();
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let secret = auth::generate_totp_secret();
+    let mut st = app.state.lock().await;
+    if st.user(&username).is_some() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "user already exists"));
+    }
+    let mut new = st.clone();
+    new.users.push(state::Admin {
+        username: username.clone(),
+        password_hash: hash,
+        totp_secret: secret.clone(),
+        created_at: state::now(),
+    });
+    new.save(&app.state_path)?;
+    *st = new;
+    tracing::info!(by = %me, %username, "user created");
+    Ok((
+        StatusCode::CREATED,
+        Json(totp_enrollment(&username, &secret)),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CodeReq {
+    code: String,
+}
+
+async fn delete_user(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(username): UrlPath<String>,
+    Json(req): Json<CodeReq>,
+) -> ApiResult<StatusCode> {
+    let me = guard(&app, &method, &headers).await?;
+    if username == me {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "you cannot delete your own account",
+        ));
+    }
+    {
+        let st = app.state.lock().await;
+        if st.user(&username).is_none() {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "user not found"));
+        }
+        if st.users.len() <= 1 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "cannot delete the last user",
+            ));
+        }
+    }
+    confirm_code(&app, &me, &req.code).await?;
+    let mut st = app.state.lock().await;
+    let mut new = st.clone();
+    new.users.retain(|u| u.username != username);
+    new.save(&app.state_path)?;
+    *st = new;
+    app.sessions.lock().await.revoke_user(&username);
+    tracing::info!(by = %me, %username, "user deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// New TOTP secret for a user who lost their authenticator (closes their sessions).
+async fn reset_user_totp(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(username): UrlPath<String>,
+    Json(req): Json<CodeReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let me = guard(&app, &method, &headers).await?;
+    if username == me {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ask another user, or use `cursus reset-admin` on the server",
+        ));
+    }
+    if app.state.lock().await.user(&username).is_none() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "user not found"));
+    }
+    confirm_code(&app, &me, &req.code).await?;
+    let secret = auth::generate_totp_secret();
+    let mut st = app.state.lock().await;
+    let mut new = st.clone();
+    match new.user_mut(&username) {
+        Some(u) => u.totp_secret = secret.clone(),
+        None => return Err(ApiError::new(StatusCode::NOT_FOUND, "user not found")),
+    }
+    new.save(&app.state_path)?;
+    *st = new;
+    app.sessions.lock().await.revoke_user(&username);
+    tracing::info!(by = %me, %username, "2FA reset");
+    Ok(Json(totp_enrollment(&username, &secret)))
 }
 
 // --- Handlers: status ------------------------------------------------------------------------
@@ -887,9 +1082,11 @@ pub struct ServeOptions {
 
 pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
     let st = State::load(&state_path)?;
-    if st.admin.is_none() {
-        bail!("no admin account: run `cursus init` first");
+    if st.users.is_empty() {
+        bail!("no user account: run `cursus init` first");
     }
+    // Persist the migration of a legacy single-admin state file.
+    st.save(&state_path)?;
     let sys = Sys::new(opts.dry_run);
     let mut report = None;
     if opts.apply {

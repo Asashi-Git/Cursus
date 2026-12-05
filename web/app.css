@@ -249,3 +249,10 @@ details summary { cursor: pointer; color: var(--muted); font-weight: 550; }
 .update-progress { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 24px 0 8px; text-align: center; }
 .spinner { width: 34px; height: 34px; border-radius: 50%; border: 3px solid var(--border-2); border-top-color: var(--accent); animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* 2FA enrollment */
+#enroll-dialog { width: min(720px, calc(100% - 32px)); }
+#enroll-dialog .config-body { grid-template-columns: 240px 1fr; }
+#enroll-secret { word-break: break-all; font-size: 14px; color: var(--gold); }
+#enroll-dialog .callout.warn { margin: 0; }
+@media (max-width: 760px) { #enroll-dialog .config-body { grid-template-columns: 1fr; } }

@@ -46,6 +46,7 @@
         <a href="#dashboard" data-view="dashboard"><span class="ico">◈</span>Tableau de bord</a>
         <a href="#clients" data-view="clients"><span class="ico">◎</span>Clients</a>
         <a href="#settings" data-view="settings"><span class="ico">⚙</span>Paramètres</a>
+        <a href="#users" data-view="users"><span class="ico">◉</span>Utilisateurs</a>
         <a href="#account" data-view="account"><span class="ico">◐</span>Compte</a>
       </nav>
       <div class="sidebar-foot">
@@ -174,6 +175,22 @@
         </form>
       </section>
 
+      <!-- Users -->
+      <section id="view-users" class="view hidden">
+        <header class="page-head">
+          <div><h2>Utilisateurs</h2><p class="muted">Comptes de l'interface web. Tous ont les mêmes droits que l'administrateur.</p></div>
+          <div class="head-actions">
+            <button class="btn btn-primary" data-action="new-user" type="button">+ Nouvel utilisateur</button>
+          </div>
+        </header>
+        <div class="card table-card">
+          <table class="table">
+            <thead><tr><th>Utilisateur</th><th>Créé</th><th class="right">Actions</th></tr></thead>
+            <tbody id="users-body"></tbody>
+          </table>
+        </div>
+      </section>
+
       <!-- Account -->
       <section id="view-account" class="view hidden">
         <header class="page-head">
@@ -246,6 +263,58 @@
       <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
       <button type="button" class="btn btn-danger" id="confirm-ok">Confirmer</button>
     </footer>
+  </dialog>
+
+  <!-- New user -->
+  <dialog id="user-dialog" class="modal modal-sm">
+    <form id="user-form" method="dialog">
+      <header class="modal-head">
+        <h3>Nouvel utilisateur</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+      </header>
+      <label>Nom d'utilisateur<input name="username" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" autocomplete="off" required></label>
+      <label>Mot de passe (12 caractères min.)<input name="password" type="password" minlength="12" autocomplete="new-password" required></label>
+      <label>Confirmer<input name="confirm" type="password" minlength="12" autocomplete="new-password" required></label>
+      <label>Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <p id="user-error" class="form-error" role="alert"></p>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
+        <button type="submit" class="btn btn-primary">Créer</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- 2FA enrollment of a new / reset user -->
+  <dialog id="enroll-dialog" class="modal">
+    <header class="modal-head">
+      <h3 id="enroll-title">Double authentification</h3>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+    </header>
+    <div class="config-body">
+      <div class="qr"><img id="enroll-qr" alt="QR code d'authentification" width="220" height="220"></div>
+      <div class="config-side">
+        <p><strong id="enroll-user"></strong> doit scanner ce QR code avec son application d'authentification
+          (Aegis, Google Authenticator…) avant sa première connexion.</p>
+        <p class="muted">Ou saisir cette clé manuellement :</p>
+        <div class="callout"><div class="row"><code id="enroll-secret" class="mono"></code>
+          <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="enroll-secret" type="button">Copier</button></div></div>
+        <p class="callout warn">Ce QR code ne sera plus affiché. Fermez cette fenêtre une fois scanné.</p>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Ask the current user's 2FA code -->
+  <dialog id="code-dialog" class="modal modal-sm">
+    <form id="code-form" method="dialog">
+      <h3 id="code-title">Confirmer</h3>
+      <p id="code-text" class="muted"></p>
+      <label>Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <p id="code-error" class="form-error" role="alert"></p>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
+        <button type="submit" class="btn btn-danger" id="code-ok">Confirmer</button>
+      </footer>
+    </form>
   </dialog>
 
   <!-- Update -->

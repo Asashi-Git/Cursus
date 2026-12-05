@@ -84,6 +84,23 @@ code=$(curl -sk -o /dev/null -w '%{http_code}' "$API/api/peers")
 "${C[@]}" -f -d "{\"username\":\"admin\",\"password\":\"$PASS\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/login" >/dev/null \
   || fail "valid login refused"
 
+step "Second user with the same rights"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d '{"username":"bob","password":"bob-password-1234","code":"000000"}' "$API/api/users")
+[ "$code" = 403 ] || fail "user created with a wrong 2FA code ($code)"
+"${C[@]}" -f -d "{\"username\":\"bob\",\"password\":\"bob-password-1234\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$API/api/users" >"$WORK/bob.json" || fail "user creation failed"
+BOB_SECRET="$(sed -n 's/.*"totp_secret":"\([A-Z0-9]*\)".*/\1/p' "$WORK/bob.json")"
+[ -n "$BOB_SECRET" ] || fail "no TOTP secret returned for the new user"
+B=(curl -sk -b "$WORK/bobjar" -c "$WORK/bobjar" -H 'X-Cursus: 1' -H 'Content-Type: application/json')
+"${B[@]}" -f -d "{\"username\":\"bob\",\"password\":\"bob-password-1234\",\"code\":\"$(oathtool --totp -b "$BOB_SECRET")\"}" \
+  "$API/api/login" >/dev/null || fail "new user cannot log in"
+"${B[@]}" -f -d '{"name":"bobs-phone","mode":"full"}' "$API/api/peers" >/dev/null || fail "new user cannot create clients"
+"${B[@]}" -f -X DELETE "$API/api/peers/bobs-phone" -o /dev/null || fail "new user cannot revoke clients"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/users/bob")
+[ "$code" = 204 ] || fail "user deletion returned $code"
+code=$("${B[@]}" -o /dev/null -w '%{http_code}' "$API/api/peers")
+[ "$code" = 401 ] || fail "deleted user still has a session ($code)"
+
 step "Create split-tunnel client over the API"
 "${C[@]}" -f -d '{"name":"alice","mode":"split","split_networks":["192.168.100.0/24"],"dns":""}' "$API/api/peers" >"$WORK/alice.json"
 grep -q '"ip":"10.0.0.2"' "$WORK/alice.json" || fail "unexpected client IP: $(cat "$WORK/alice.json")"

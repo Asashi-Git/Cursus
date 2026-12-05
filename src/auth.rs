@@ -117,6 +117,7 @@ pub fn random_token() -> String {
 // --- Sessions and throttling ------------------------------------------------------
 
 struct Session {
+    username: String,
     created: Instant,
     last_seen: Instant,
 }
@@ -131,18 +132,19 @@ struct Failures {
 pub struct Sessions {
     sessions: HashMap<String, Session>,
     failures: HashMap<IpAddr, Failures>,
-    /// Last TOTP step accepted, to reject code replay.
-    pub last_totp_step: u64,
+    /// Last TOTP step accepted per user, to reject code replay.
+    totp_steps: HashMap<String, u64>,
 }
 
 impl Sessions {
-    pub fn create(&mut self) -> String {
+    pub fn create(&mut self, username: &str) -> String {
         self.prune();
         let token = random_token();
         let now = Instant::now();
         self.sessions.insert(
             token.clone(),
             Session {
+                username: username.to_string(),
                 created: now,
                 last_seen: now,
             },
@@ -150,7 +152,8 @@ impl Sessions {
         token
     }
 
-    pub fn validate(&mut self, token: &str) -> bool {
+    /// Username of a valid session (refreshes its idle timer).
+    pub fn validate(&mut self, token: &str) -> Option<String> {
         let now = Instant::now();
         match self.sessions.get_mut(token) {
             Some(s)
@@ -158,13 +161,13 @@ impl Sessions {
                     && now.duration_since(s.created) < SESSION_MAX =>
             {
                 s.last_seen = now;
-                true
+                Some(s.username.clone())
             }
             Some(_) => {
                 self.sessions.remove(token);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
@@ -172,8 +175,20 @@ impl Sessions {
         self.sessions.remove(token);
     }
 
-    pub fn revoke_all(&mut self) {
-        self.sessions.clear();
+    /// Close every session of one user (password change, account deleted).
+    pub fn revoke_user(&mut self, username: &str) {
+        self.sessions.retain(|_, s| s.username != username);
+    }
+
+    /// Accept a TOTP step for `username` only once (no replay of a code).
+    pub fn accept_totp_step(&mut self, username: &str, step: u64) -> bool {
+        let last = self.totp_steps.entry(username.to_string()).or_insert(0);
+        if step > *last {
+            *last = step;
+            true
+        } else {
+            false
+        }
     }
 
     fn prune(&mut self) {
@@ -262,10 +277,23 @@ mod tests {
     #[test]
     fn sessions_validate_and_revoke() {
         let mut s = Sessions::default();
-        let t = s.create();
-        assert!(s.validate(&t));
-        assert!(!s.validate("nope"));
+        let t = s.create("alice");
+        let other = s.create("bob");
+        assert_eq!(s.validate(&t).as_deref(), Some("alice"));
+        assert!(s.validate("nope").is_none());
         s.revoke(&t);
-        assert!(!s.validate(&t));
+        assert!(s.validate(&t).is_none());
+        s.revoke_user("bob");
+        assert!(s.validate(&other).is_none());
+    }
+
+    #[test]
+    fn totp_replay_is_tracked_per_user() {
+        let mut s = Sessions::default();
+        assert!(s.accept_totp_step("alice", 100));
+        assert!(!s.accept_totp_step("alice", 100), "same code twice");
+        assert!(!s.accept_totp_step("alice", 99), "older code");
+        assert!(s.accept_totp_step("bob", 100), "other user, own counter");
+        assert!(s.accept_totp_step("alice", 101));
     }
 }

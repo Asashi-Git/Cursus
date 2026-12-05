@@ -78,6 +78,8 @@ const ui = { peers: [], settings: null, status: null, update: null, editing: nul
 
 function showLogin() {
   clearInterval(ui.timer);
+  // Never leave a dialog (2FA secret, client config) over the login screen.
+  $$("dialog[open]").forEach((d) => d.close());
   $("#app").classList.add("hidden");
   $("#login").classList.remove("hidden");
   $("#login-form [name=username]").focus();
@@ -115,8 +117,9 @@ $("#login-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("#login-form [name=code]").addEventListener("input", (e) => {
-  e.target.value = e.target.value.replace(/\D/g, "").slice(0, 6);
+// Keep only digits in every 2FA code field.
+document.addEventListener("input", (e) => {
+  if (e.target.classList?.contains("otp")) e.target.value = e.target.value.replace(/\D/g, "").slice(0, 6);
 });
 
 async function logout() {
@@ -126,14 +129,126 @@ async function logout() {
 
 // --- Routing -------------------------------------------------------------------
 
-const VIEWS = ["dashboard", "clients", "settings", "account"];
+const VIEWS = ["dashboard", "clients", "settings", "users", "account"];
 
 function route() {
   const view = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "dashboard";
   VIEWS.forEach((v) => $(`#view-${v}`).classList.toggle("hidden", v !== view));
   $$(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
   if (view === "settings") fillSettings();
+  if (view === "users") loadUsers();
   refresh();
+}
+
+// --- Users ---------------------------------------------------------------------
+
+async function loadUsers() {
+  try {
+    const users = await api("GET", "/api/users");
+    $("#users-body").innerHTML = users
+      .map((u) => {
+        const n = esc(u.username);
+        const actions = u.you
+          ? `<span class="muted">Changez votre mot de passe dans « Compte »</span>`
+          : `<button class="btn btn-ghost btn-sm" data-action="reset-user-totp" data-name="${n}">Réinitialiser la 2FA</button>
+             <button class="btn btn-danger btn-sm" data-action="delete-user" data-name="${n}">Supprimer</button>`;
+        return `<tr>
+          <td><div class="client-name"><span class="dot on"></span>${n}${u.you ? ` <span class="badge full">vous</span>` : ""}</div></td>
+          <td>${u.created_at ? ago(u.created_at) : "–"}</td>
+          <td class="right">${actions}</td></tr>`;
+      })
+      .join("");
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, true);
+  }
+}
+
+function showEnrollment(e, title) {
+  $("#enroll-title").textContent = title;
+  $("#enroll-user").textContent = e.username;
+  $("#enroll-secret").textContent = e.totp_secret;
+  // SVG from our own server, shown through a data: URL (no innerHTML).
+  $("#enroll-qr").src = "data:image/svg+xml;base64," + btoa(e.qr_svg);
+  $("#enroll-dialog").showModal();
+}
+
+function openUserDialog() {
+  const f = $("#user-form");
+  f.reset();
+  $("#user-error").textContent = "";
+  $("#user-dialog").showModal();
+  f.username.focus();
+}
+
+$("#user-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  $("#user-error").textContent = "";
+  if (f.password.value !== f.confirm.value) {
+    $("#user-error").textContent = "Les mots de passe ne correspondent pas.";
+    return;
+  }
+  setBusy(f, true);
+  try {
+    const enrollment = await api("POST", "/api/users", {
+      username: f.username.value.trim(),
+      password: f.password.value,
+      code: f.code.value.trim(),
+    });
+    $("#user-dialog").close();
+    toast(`Utilisateur ${enrollment.username} créé`);
+    showEnrollment(enrollment, `Nouvel utilisateur : ${enrollment.username}`);
+    loadUsers();
+  } catch (err) {
+    $("#user-error").textContent = err.message;
+    f.code.value = "";
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+/** Ask the current user's 2FA code, then run `action(code)`. */
+function withCode(title, text, okLabel, action) {
+  const d = $("#code-dialog");
+  const f = $("#code-form");
+  f.reset();
+  $("#code-title").textContent = title;
+  $("#code-text").textContent = text;
+  $("#code-ok").textContent = okLabel;
+  $("#code-error").textContent = "";
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    setBusy(f, true);
+    try {
+      await action(f.code.value.trim());
+      d.close();
+    } catch (err) {
+      $("#code-error").textContent = err.message;
+      f.code.value = "";
+    } finally {
+      setBusy(f, false);
+    }
+  };
+  d.showModal();
+  f.code.focus();
+}
+
+function userAction(action, name) {
+  const path = `/api/users/${encodeURIComponent(name)}`;
+  if (action === "delete-user") {
+    withCode("Supprimer cet utilisateur ?", `${name} ne pourra plus se connecter et ses sessions sont fermées immédiatement.`, "Supprimer",
+      async (code) => {
+        await api("DELETE", path, { code });
+        toast(`${name} supprimé`);
+        loadUsers();
+      });
+  } else if (action === "reset-user-totp") {
+    withCode("Réinitialiser la double authentification ?", `L'ancien code de ${name} cessera de fonctionner. Un nouveau QR code sera affiché.`, "Réinitialiser",
+      async (code) => {
+        const enrollment = await api("POST", `${path}/totp`, { code });
+        showEnrollment(enrollment, `Nouvelle 2FA : ${name}`);
+      });
+  }
 }
 window.addEventListener("hashchange", route);
 
@@ -532,6 +647,9 @@ document.addEventListener("click", (e) => {
   switch (action) {
     case "logout": logout(); break;
     case "new-client": openClientDialog(null); break;
+    case "new-user": openUserDialog(); break;
+    case "delete-user":
+    case "reset-user-totp": userAction(action, name); break;
     case "edit-client": openClientDialog(ui.peers.find((p) => p.name === name)); break;
     case "show-config": showConfig(name); break;
     case "toggle-client":

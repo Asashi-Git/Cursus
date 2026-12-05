@@ -52,11 +52,31 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
-    /// Reset the admin password and TOTP secret (lost phone / password)
+    /// Reset a user's password and TOTP secret (lost phone / password)
     ResetAdmin {
+        /// Account to reset (default: the first one)
+        #[arg(long)]
+        username: Option<String>,
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Manage web interface users (all users have full rights)
+    #[command(subcommand)]
+    User(UserCmd),
+}
+
+#[derive(Subcommand)]
+enum UserCmd {
+    /// List users
+    List,
+    /// Create a user (password + new TOTP secret)
+    Add {
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Delete a user
+    Remove { username: String },
 }
 
 #[derive(Args)]
@@ -179,19 +199,60 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Doctor => doctor(&cli.state),
         Cmd::Peer(p) => peer(&cli.state, p),
         Cmd::Update { check } => self_update(check),
-        Cmd::ResetAdmin { password_stdin } => {
+        Cmd::ResetAdmin {
+            username,
+            password_stdin,
+        } => {
             let mut st = State::load(&cli.state)?;
-            let username = st
-                .admin
-                .as_ref()
-                .map(|a| a.username.clone())
+            let username = username
+                .or_else(|| st.users.first().map(|u| u.username.clone()))
                 .unwrap_or_else(|| "admin".into());
-            st.admin = Some(create_admin(&username, password_stdin)?);
+            let fresh = create_admin(&username, password_stdin)?;
+            match st.user_mut(&username) {
+                Some(u) => *u = fresh,
+                None => st.users.push(fresh),
+            }
             st.save(&cli.state)?;
-            println!("admin reset; restart the service to close existing sessions");
+            println!("user {username} reset; restart the service to close existing sessions");
             Ok(())
         }
+        Cmd::User(u) => user(&cli.state, u),
     }
+}
+
+fn user(path: &Path, cmd: UserCmd) -> Result<()> {
+    let mut st = State::load(path)?;
+    match cmd {
+        UserCmd::List => {
+            for u in &st.users {
+                println!("{}", u.username);
+            }
+        }
+        UserCmd::Add {
+            username,
+            password_stdin,
+        } => {
+            state::validate_peer_name(&username).context("invalid username")?;
+            if st.user(&username).is_some() {
+                bail!("user {username} already exists");
+            }
+            st.users.push(create_admin(&username, password_stdin)?);
+            st.save(path)?;
+            println!("user {username} created; restart the service to load it");
+        }
+        UserCmd::Remove { username } => {
+            if st.user(&username).is_none() {
+                bail!("user {username} not found");
+            }
+            if st.users.len() == 1 {
+                bail!("cannot remove the last user");
+            }
+            st.users.retain(|u| u.username != username);
+            st.save(path)?;
+            println!("user {username} removed; restart the service to close their sessions");
+        }
+    }
+    Ok(())
 }
 
 fn init(path: &Path, a: InitArgs) -> Result<()> {
@@ -238,7 +299,7 @@ fn init(path: &Path, a: InitArgs) -> Result<()> {
 
     let kp = wg::generate_keypair();
     let mut st = State::new(kp.private, kp.public, settings);
-    st.admin = Some(create_admin(&a.username, a.password_stdin)?);
+    st.users.push(create_admin(&a.username, a.password_stdin)?);
     st.save(path)?;
     println!("\nState saved to {}", path.display());
     println!("Next: `cursus serve` (or `systemctl enable --now cursus`).");
@@ -294,6 +355,7 @@ fn create_admin(username: &str, password_stdin: bool) -> Result<Admin> {
         username: username.to_string(),
         password_hash: auth::hash_password(&password)?,
         totp_secret: secret,
+        created_at: state::now(),
     })
 }
 

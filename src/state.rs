@@ -71,12 +71,15 @@ impl Settings {
     }
 }
 
+/// A web interface account. Every account has full administrator rights.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Admin {
     pub username: String,
     pub password_hash: String,
     /// Base32 TOTP secret.
     pub totp_secret: String,
+    #[serde(default)]
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,18 +129,24 @@ pub struct State {
     pub server_private_key: String,
     pub server_public_key: String,
     pub settings: Settings,
+    /// Single account of state files written by Cursus <= 0.3; moved into
+    /// `users` when loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<Admin>,
+    #[serde(default)]
+    pub users: Vec<Admin>,
     pub peers: Vec<Peer>,
 }
 
 impl State {
     pub fn new(private_key: String, public_key: String, settings: Settings) -> Self {
         State {
-            version: 1,
+            version: 2,
             server_private_key: private_key,
             server_public_key: public_key,
             settings,
             admin: None,
+            users: Vec::new(),
             peers: Vec::new(),
         }
     }
@@ -148,7 +157,25 @@ impl State {
         })?;
         let st: State = serde_json::from_str(&raw)
             .with_context(|| format!("invalid state file {}", path.display()))?;
-        Ok(st)
+        Ok(st.migrated())
+    }
+
+    fn migrated(mut self) -> State {
+        if let Some(a) = self.admin.take() {
+            if !self.users.iter().any(|u| u.username == a.username) {
+                self.users.insert(0, a);
+            }
+        }
+        self.version = self.version.max(2);
+        self
+    }
+
+    pub fn user(&self, username: &str) -> Option<&Admin> {
+        self.users.iter().find(|u| u.username == username)
+    }
+
+    pub fn user_mut(&mut self, username: &str) -> Option<&mut Admin> {
+        self.users.iter_mut().find(|u| u.username == username)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -320,6 +347,31 @@ mod tests {
         assert_eq!(p.client_allowed_ips(&vpn), "10.0.0.0/24, 192.168.1.0/24");
         p.mode = TunnelMode::Full;
         assert_eq!(p.client_allowed_ips(&vpn), "0.0.0.0/0, ::/0");
+    }
+
+    #[test]
+    fn legacy_single_admin_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut legacy =
+            serde_json::to_value(State::new("p".into(), "q".into(), Settings::default())).unwrap();
+        legacy["version"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("users");
+        legacy["admin"] =
+            serde_json::json!({"username": "admin", "password_hash": "h", "totp_secret": "S"});
+        fs::write(&path, legacy.to_string()).unwrap();
+
+        let st = State::load(&path).unwrap();
+        assert!(st.admin.is_none());
+        assert_eq!(st.users.len(), 1);
+        assert_eq!(st.user("admin").unwrap().totp_secret, "S");
+        st.save(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("\"admin\":"),
+            "legacy field must not be written back"
+        );
+        assert_eq!(State::load(&path).unwrap().users.len(), 1);
     }
 
     #[test]

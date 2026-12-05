@@ -13,6 +13,9 @@ une interface web moderne (thème sombre) protégée par mot de passe **et** dou
 - **2FA obligatoire** : mot de passe Argon2id + code TOTP (Aegis, Google Authenticator, …),
   protection contre le rejeu des codes, blocage après 5 échecs, sessions courtes, cookies
   `HttpOnly`/`SameSite=Strict`, protection CSRF, CSP stricte, HTTPS par défaut.
+- **Plusieurs utilisateurs** : chaque compte a son mot de passe et sa propre 2FA, avec les mêmes
+  droits que l'administrateur. Création, suppression et réinitialisation de la 2FA depuis
+  l'interface, confirmées par le code 2FA de la personne qui agit.
 - **Tunnel complet ou partiel** au choix pour chaque client, avec des réseaux prédéfinis.
 - **IP des clients conservée (mode routé)** : le trafic des clients traverse le serveur avec leur
   propre IP VPN (`10.0.0.x`), jamais masquée derrière l'IP du serveur. Vos règles de pare-feu
@@ -62,7 +65,8 @@ table `inet cursus` en nftables) sans jamais masquer les clients, sauf si vous a
 | `cursus down` | Supprime l'interface et les règles Cursus |
 | `cursus doctor` | Vérifie que la machine peut faire tourner Cursus |
 | `cursus peer list/add/show/remove` | Gère les clients sans l'interface web |
-| `cursus reset-admin` | Nouveau mot de passe et nouveau secret TOTP (téléphone perdu) |
+| `cursus user list/add/remove` | Gère les comptes de l'interface web |
+| `cursus reset-admin [--username X]` | Nouveau mot de passe et nouveau secret TOTP (téléphone perdu) |
 
 L'état (paramètres, clients, clés) est stocké dans `/var/lib/cursus/state.json` (mode 600).
 
