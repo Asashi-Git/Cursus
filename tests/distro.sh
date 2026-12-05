@@ -8,7 +8,8 @@ chmod +x "$BIN"
 
 # Installs the dependencies with the native package manager, the binary and
 # the service file, exactly like on a real server.
-CURSUS_BINARY="$BIN" CURSUS_NO_START=1 sh ./install.sh
+CURSUS_BINARY="$BIN" CURSUS_NO_START=1 CURSUS_HA=1 sh ./install.sh
+command -v keepalived
 
 cursus --version
 wg --version

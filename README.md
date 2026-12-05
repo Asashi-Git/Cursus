@@ -70,8 +70,29 @@ Sur pfSense : *System › Routing › Gateways* (ajoutez l'IP LAN du serveur com
 *System › Routing › Static Routes* (réseau `10.0.0.0/24` via cette passerelle). Le NAT sortant
 automatique de pfSense couvre ce réseau pour l'accès Internet en tunnel complet.
 
-Cursus active le forwarding IPv4 et ajoute ses propres règles (chaînes `CURSUS-*` en iptables, ou
-table `inet cursus` en nftables) sans jamais masquer les clients, sauf si vous activez le NAT.
+Cursus active le forwarding IPv4 et ajoute ses propres règles, par interface (chaînes
+`CURSUS-IN/FWD/NAT-wg0` en iptables, ou table `inet cursus_wg0` en nftables), sans jamais masquer les
+clients, sauf si vous activez le NAT.
+
+## Haute disponibilité (deux serveurs)
+
+Deux serveurs Cursus partagent la même configuration et une IP virtuelle (VRRP, keepalived) :
+
+1. Installez chaque serveur avec keepalived : `curl -fsSL …/install.sh | sudo CURSUS_HA=1 sh`,
+   puis `sudo cursus init`.
+2. Page **Haute disponibilité** du premier serveur : « Activer en primaire » avec l'adresse du
+   second (`https://IP`) et une IP libre du LAN comme IP virtuelle. Copiez le secret affiché.
+3. Sur le second : « Rejoindre en secondaire » avec ce secret. Il reçoit les interfaces (mêmes
+   clés), les clients et les utilisateurs, et passe en lecture seule.
+4. Sur le routeur : redirigez le port UDP WireGuard vers l'IP virtuelle et, en mode routé, faites
+   passer la route statique du réseau VPN par cette même IP.
+
+Le primaire pousse son état à chaque modification et toutes les 30 s, chiffré et authentifié
+(ChaCha20-Poly1305, clé dérivée du secret partagé, anti-rejeu). keepalived bascule l'IP virtuelle en
+quelques secondes si le primaire tombe ou perd une interface WireGuard. Si le primaire est perdu,
+« Promouvoir en primaire » sur le secondaire : l'ancien primaire ne peut plus écraser la configuration
+tant qu'il n'est pas repassé en secondaire. Les deux serveurs doivent se joindre en HTTPS, échanger le
+protocole VRRP (IP 112) et avoir l'heure synchronisée (NTP).
 
 ## Ligne de commande
 
@@ -85,6 +106,7 @@ table `inet cursus` en nftables) sans jamais masquer les clients, sauf si vous a
 | `cursus peer list/add/show/remove` | Gère les clients sans l'interface web |
 | `cursus user list/add/remove` | Gère les comptes de l'interface web |
 | `cursus interface list/add/remove` | Gère les interfaces WireGuard (wg0, wg1…) |
+| `cursus cluster status/check` | État de la haute disponibilité ; `check` sert de test de santé à keepalived |
 | `cursus reset-admin [--username X]` | Nouveau mot de passe et nouveau secret TOTP (téléphone perdu) |
 
 L'état (paramètres, clients, clés) est stocké dans `/var/lib/cursus/state.json` (mode 600).

@@ -1,6 +1,7 @@
 //! Cursus: WireGuard server manager with a 2FA-protected web interface.
 
 mod auth;
+mod cluster;
 mod metrics;
 mod state;
 mod system;
@@ -62,6 +63,9 @@ enum Cmd {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// High availability: health check for keepalived, status
+    #[command(subcommand)]
+    Cluster(ClusterCmd),
     /// Manage WireGuard interfaces (wg0, wg1...)
     #[command(subcommand)]
     Interface(IfaceCmd),
@@ -113,6 +117,14 @@ struct PeerExtra {
     /// Unix time after which the client is disabled
     #[arg(long)]
     expires_at: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Exit 0 when every WireGuard interface of Cursus is up (keepalived check)
+    Check,
+    /// Show the high availability status of this node
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -277,6 +289,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Interface(i) => interface(&cli.state, i),
+        Cmd::Cluster(c) => cluster_cmd(&cli.state, c),
         Cmd::Doctor => doctor(&cli.state),
         Cmd::Peer(p) => peer(&cli.state, p),
         Cmd::Update { check } => self_update(check),
@@ -695,4 +708,52 @@ fn self_update(check_only: bool) -> Result<()> {
         "restart the service to use it: systemctl restart cursus (or rc-service cursus restart)"
     );
     Ok(())
+}
+
+fn cluster_cmd(path: &Path, cmd: ClusterCmd) -> Result<()> {
+    let st = State::load(path)?;
+    match cmd {
+        ClusterCmd::Check => {
+            // Used by keepalived: give up the virtual IP when an interface is gone.
+            let sys = system::Sys::new(false);
+            for n in &st.nets {
+                if !system::interface_up(&sys, n.name()) {
+                    bail!("interface {} is down", n.name());
+                }
+            }
+            Ok(())
+        }
+        ClusterCmd::Status => {
+            let Some(c) = st.cluster else {
+                println!("high availability: off");
+                return Ok(());
+            };
+            let sys = system::Sys::new(false);
+            println!("role:        {:?}", c.role);
+            println!("other node:  {}", c.peer_url);
+            match c.vip {
+                Some(v) => println!(
+                    "virtual IP:  {v} ({})",
+                    if system::holds_vip(&sys, &v) {
+                        "held by this node"
+                    } else {
+                        "on the other node"
+                    }
+                ),
+                None => println!("virtual IP:  none"),
+            }
+            println!(
+                "last sync:   {}",
+                if c.last_sync == 0 {
+                    "never".to_string()
+                } else {
+                    format!("{} (unix time)", c.last_sync)
+                }
+            );
+            if let Some(e) = c.last_error {
+                println!("last error:  {e}");
+            }
+            Ok(())
+        }
+    }
 }

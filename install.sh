@@ -8,6 +8,7 @@
 #   CURSUS_BINARY=/path/to/cursus   install this binary instead of downloading
 #   CURSUS_VERSION=v0.1.0           release to download (default: latest)
 #   CURSUS_NO_START=1               do not enable/start the service
+#   CURSUS_HA=1                     also install keepalived (high availability)
 set -eu
 
 REPO="Asashi-Git/Cursus"
@@ -32,6 +33,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 extra=""
 if ! have iptables && ! have nft; then extra="nftables"; fi
 have curl || extra="$extra curl"
+if [ "${CURSUS_HA:-0}" = "1" ] && ! have keepalived; then extra="$extra keepalived"; fi
 
 if have apt-get; then
   export DEBIAN_FRONTEND=noninteractive
@@ -91,6 +93,7 @@ fi
 log "installed $("$PREFIX/cursus" --version)"
 
 install -d -m 0700 /var/lib/cursus
+if [ "${CURSUS_HA:-0}" = "1" ]; then install -d -m 0755 /etc/keepalived; fi
 
 # --- Service ------------------------------------------------------------------------
 if [ -d /run/systemd/system ] || have systemctl; then
@@ -110,7 +113,7 @@ RestartSec=3
 NoNewPrivileges=yes
 ProtectSystem=full
 # /usr/local/bin stays writable so the web interface can install updates
-ReadWritePaths=/etc/sysctl.d /var/lib/cursus /usr/local/bin
+ReadWritePaths=/etc/sysctl.d /var/lib/cursus /usr/local/bin -/etc/keepalived
 ProtectHome=yes
 PrivateTmp=yes
 

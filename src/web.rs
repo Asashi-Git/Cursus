@@ -1,6 +1,7 @@
 //! HTTPS web interface and JSON API.
 
 use crate::auth::{self, Sessions};
+use crate::cluster;
 use crate::metrics;
 use crate::state::{self, Peer, State, TunnelMode};
 use crate::system::{self, ApplyReport, Sys};
@@ -44,6 +45,8 @@ pub struct App {
     pub exe: PathBuf,
     pub metrics: std::sync::Mutex<metrics::History>,
     pub metrics_path: PathBuf,
+    /// Wakes the cluster pusher after a change.
+    pub sync_notify: tokio::sync::Notify,
 }
 
 type Shared = Arc<App>;
@@ -122,6 +125,11 @@ pub fn router(app: Shared) -> Router {
         .route("/api/update", get(get_update).post(run_update))
         .route("/api/update/check", post(check_update))
         .route("/api/metrics", get(get_metrics))
+        .route("/api/cluster", get(get_cluster).put(put_cluster))
+        .route("/api/cluster/sync", post(cluster_sync))
+        .route("/api/cluster/sync-now", post(cluster_sync_now))
+        .route("/api/cluster/promote", post(cluster_promote))
+        .route("/api/cluster/demote", post(cluster_demote))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
 }
@@ -335,6 +343,7 @@ async fn change_password(
     Json(req): Json<PasswordReq>,
 ) -> ApiResult<StatusCode> {
     let username = guard(&app, &method, &headers).await?;
+    ensure_writable(&*app.state.lock().await)?;
     auth::check_password_strength(&req.new)?;
     let current_hash = app
         .state
@@ -415,6 +424,7 @@ async fn create_user(
     Json(req): Json<NewUserReq>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let me = guard(&app, &method, &headers).await?;
+    ensure_writable(&*app.state.lock().await)?;
     let username = req.username.trim().to_string();
     state::validate_peer_name(&username).map_err(|_| {
         ApiError::new(
@@ -468,6 +478,7 @@ async fn delete_user(
     Json(req): Json<CodeReq>,
 ) -> ApiResult<StatusCode> {
     let me = guard(&app, &method, &headers).await?;
+    ensure_writable(&*app.state.lock().await)?;
     if username == me {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -506,6 +517,7 @@ async fn reset_user_totp(
     Json(req): Json<CodeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let me = guard(&app, &method, &headers).await?;
+    ensure_writable(&*app.state.lock().await)?;
     if username == me {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -627,6 +639,13 @@ async fn status(
     let first = st.nets.first().ok_or_else(no_interface)?;
     let net = tokio::task::block_in_place(|| system::detect_net(&app.sys, &first.settings));
     let stats = tokio::task::block_in_place(|| all_stats(&app, &st));
+    // With high availability the router must use the virtual IP as gateway.
+    let gateway = st
+        .cluster
+        .as_ref()
+        .and_then(|c| c.vip)
+        .map(|v| v.addr().to_string())
+        .unwrap_or_else(|| net.lan_ip.clone());
     let lan6 = if net.lan_ip6.is_empty() {
         "<server LAN IPv6>".to_string()
     } else {
@@ -650,7 +669,7 @@ async fn status(
             "vpn_cidr": s.vpn_cidr.trunc().to_string(),
             "server_ip": s.server_ip().to_string(),
             "nat": s.nat,
-            "route_hint": system::route_hint(s, &net.lan_ip),
+            "route_hint": system::route_hint(s, &gateway),
             "ipv6": s.ipv6,
             "nat6": s.nat6,
             "vpn_cidr6": s.vpn_cidr6.trunc().to_string(),
@@ -676,6 +695,7 @@ async fn status(
         "lan_ip6": net.lan_ip6,
         "forwarding": forwarding,
         "apply_enabled": app.apply_enabled,
+        "cluster_role": st.cluster.as_ref().map(|c| c.role),
         "peers_total": total,
         "peers_online": online,
     });
@@ -1068,8 +1088,31 @@ fn peer_iface(st: &State, name: &str) -> ApiResult<String> {
         .ok_or_else(not_found)
 }
 
+/// A secondary node only takes changes from its primary.
+fn ensure_writable(st: &State) -> ApiResult<()> {
+    if st
+        .cluster
+        .as_ref()
+        .is_some_and(|c| c.role == cluster::Role::Secondary)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this node is a read-only secondary: make the change on the primary",
+        ));
+    }
+    Ok(())
+}
+
 /// Apply `new` to the host and persist it; roll back the host on failure.
 async fn commit(app: &App, current: &mut State, new: State) -> ApiResult<()> {
+    ensure_writable(current)?;
+    commit_unchecked(app, current, new).await?;
+    // Replicate to the secondary right away.
+    app.sync_notify.notify_one();
+    Ok(())
+}
+
+async fn commit_unchecked(app: &App, current: &mut State, new: State) -> ApiResult<()> {
     if app.apply_enabled {
         let res = tokio::task::block_in_place(|| system::apply(&app.sys, &new));
         match res {
@@ -1831,6 +1874,378 @@ async fn get_metrics(
     })))
 }
 
+// --- High availability -----------------------------------------------------------------------
+
+/// State format understood by this version (refuse replicas from the future).
+const STATE_FORMAT: u32 = 3;
+
+/// keepalived for the current cluster settings.
+async fn apply_ha(app: &App, st: &State) {
+    if !app.apply_enabled {
+        return;
+    }
+    let settings = st
+        .nets
+        .first()
+        .map(|n| n.settings.clone())
+        .unwrap_or_default();
+    let exe = app.exe.display().to_string();
+    let state_path = app.state_path.display().to_string();
+    let warnings = tokio::task::block_in_place(|| {
+        system::apply_vrrp(&app.sys, st.cluster.as_ref(), &settings, &exe, &state_path)
+    });
+    for w in warnings {
+        tracing::warn!("high availability: {w}");
+        if let Some(r) = app.last_report.lock().await.as_mut() {
+            if !r.warnings.contains(&w) {
+                r.warnings.push(w);
+            }
+        }
+    }
+}
+
+/// Primary side: push the state to the secondary after each change and
+/// every 30 s (heals after an outage of either node).
+async fn cluster_pusher(app: Shared) {
+    loop {
+        tokio::select! {
+            _ = app.sync_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
+        if let Err(e) = push_once(&app).await {
+            tracing::debug!("cluster push: {e:#}");
+        }
+    }
+}
+
+async fn push_once(app: &App) -> Result<()> {
+    let (env, peer_url) = {
+        let mut st = app.state.lock().await;
+        let Some(c) = st
+            .cluster
+            .clone()
+            .filter(|c| c.role == cluster::Role::Primary)
+        else {
+            return Ok(());
+        };
+        let replica = cluster::Replica {
+            format: STATE_FORMAT,
+            from_version: update::CURRENT.to_string(),
+            epoch: c.epoch,
+            nets: st.nets.clone(),
+            users: st.users.clone(),
+            vip: c.vip,
+            vrid: c.vrid,
+        };
+        let seq = c.seq + 1;
+        let env = cluster::seal(&c.secret, seq, state::now(), &serde_json::to_vec(&replica)?)?;
+        if let Some(cl) = st.cluster.as_mut() {
+            cl.seq = seq;
+        }
+        st.save(&app.state_path)?;
+        (env, c.peer_url)
+    };
+    let result = tokio::task::spawn_blocking(move || cluster::push(&peer_url, &env)).await?;
+    let mut st = app.state.lock().await;
+    if let Some(c) = st.cluster.as_mut() {
+        match &result {
+            Ok(ack) => {
+                c.last_sync = state::now();
+                c.last_error = None;
+                c.peer_version = Some(ack.version.clone());
+            }
+            Err(e) => c.last_error = Some(format!("{e:#}")),
+        }
+    }
+    let _ = st.save(&app.state_path);
+    result.map(|_| ())
+}
+
+/// Secondary side: receive a sealed replica from the primary.
+async fn cluster_sync(
+    AxState(app): AxState<Shared>,
+    Json(env): Json<cluster::Envelope>,
+) -> ApiResult<Json<cluster::PushAck>> {
+    let mut st = app.state.lock().await;
+    let c = st.cluster.clone().ok_or_else(|| {
+        ApiError::new(StatusCode::NOT_FOUND, "high availability is not configured")
+    })?;
+    // Authenticate first (sequence checked below, once the epoch is known).
+    let plain = cluster::open(&c.secret, &env, state::now(), 0)
+        .map_err(|e| ApiError::new(StatusCode::UNAUTHORIZED, format!("{e:#}")))?;
+    let replica: cluster::Replica = serde_json::from_slice(&plain)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("bad replica: {e}")))?;
+    if c.role == cluster::Role::Primary {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this node is the primary: demote one of the two nodes",
+        ));
+    }
+    // A newer epoch (a promotion happened) restarts the ordering; within an
+    // epoch every message must be newer than the last one accepted.
+    if replica.epoch == c.epoch && env.seq <= c.seq {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "replayed or out-of-order message",
+        ));
+    }
+    if replica.format > STATE_FORMAT {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "update this node first (the primary runs {})",
+                replica.from_version
+            ),
+        ));
+    }
+    if replica.epoch < c.epoch {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "stale primary (it was replaced by a promotion): demote it",
+        ));
+    }
+    let mut new = st.clone();
+    let removed: Vec<String> = st
+        .users
+        .iter()
+        .filter(|u| !replica.users.iter().any(|r| r.username == u.username))
+        .map(|u| u.username.clone())
+        .collect();
+    new.nets = replica.nets;
+    new.users = replica.users;
+    let vip_changed = c.vip != replica.vip || c.vrid != replica.vrid;
+    if let Some(cl) = new.cluster.as_mut() {
+        cl.seq = env.seq;
+        cl.epoch = replica.epoch;
+        cl.vip = replica.vip;
+        cl.vrid = replica.vrid;
+        cl.last_sync = state::now();
+        cl.last_error = None;
+        cl.peer_version = Some(replica.from_version);
+    }
+    commit_unchecked(&app, &mut st, new).await?;
+    {
+        let mut sessions = app.sessions.lock().await;
+        for u in removed {
+            sessions.revoke_user(&u);
+        }
+    }
+    if vip_changed {
+        let snapshot = st.clone();
+        apply_ha(&app, &snapshot).await;
+    }
+    let vrrp_master = st
+        .cluster
+        .as_ref()
+        .and_then(|c| c.vip)
+        .is_some_and(|v| tokio::task::block_in_place(|| system::holds_vip(&app.sys, &v)));
+    Ok(Json(cluster::PushAck {
+        version: update::CURRENT.to_string(),
+        role: Some(cluster::Role::Secondary),
+        vrrp_master,
+    }))
+}
+
+async fn get_cluster(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await.clone();
+    let Some(c) = st.cluster else {
+        return Ok(Json(json!({
+            "configured": false,
+            "keepalived": system::has_cmd("keepalived"),
+        })));
+    };
+    let holds = c
+        .vip
+        .is_some_and(|v| tokio::task::block_in_place(|| system::holds_vip(&app.sys, &v)));
+    Ok(Json(json!({
+        "configured": true,
+        "role": c.role,
+        "peer_url": c.peer_url,
+        "vip": c.vip.map(|v| v.to_string()),
+        "vrid": c.vrid,
+        "vrrp_interface": c.vrrp_interface,
+        "holds_vip": holds,
+        "last_sync": c.last_sync,
+        "last_error": c.last_error,
+        "peer_version": c.peer_version,
+        "epoch": c.epoch,
+        "keepalived": system::has_cmd("keepalived"),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ClusterReq {
+    /// "primary", "secondary" or "off".
+    mode: String,
+    peer_url: Option<String>,
+    /// Secret of the primary (secondary only).
+    secret: Option<String>,
+    /// Virtual IP with prefix (primary only; the secondary receives it).
+    vip: Option<String>,
+    vrid: Option<u8>,
+    vrrp_interface: Option<String>,
+    code: String,
+}
+
+async fn put_cluster(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(req): Json<ClusterReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let me = guard(&app, &method, &headers).await?;
+    confirm_code(&app, &me, &req.code).await?;
+    let mut st = app.state.lock().await;
+    let mut new = st.clone();
+    let mut shown_secret = None;
+    match req.mode.as_str() {
+        "off" => new.cluster = None,
+        mode @ ("primary" | "secondary") => {
+            let peer_url = cluster::validate_peer_url(req.peer_url.as_deref().unwrap_or_default())?;
+            let iface = req.vrrp_interface.unwrap_or_default().trim().to_string();
+            if !iface
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c))
+                || iface.len() > 15
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid interface name",
+                ));
+            }
+            let previous = st.cluster.clone();
+            let mut c = if mode == "primary" {
+                let vip = match req.vip.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    Some(v) => Some(v.parse::<Ipv4Net>().map_err(|_| {
+                        ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid virtual IP (e.g. 192.168.60.120/24)",
+                        )
+                    })?),
+                    None => None,
+                };
+                let secret = previous
+                    .as_ref()
+                    .map(|p| p.secret.clone())
+                    .unwrap_or_else(cluster::generate_secret);
+                shown_secret = Some(secret.clone());
+                cluster::Cluster {
+                    role: cluster::Role::Primary,
+                    peer_url,
+                    secret,
+                    vip,
+                    vrid: req.vrid.unwrap_or(51).max(1),
+                    vrrp_interface: iface,
+                    seq: previous.as_ref().map(|p| p.seq).unwrap_or(0),
+                    epoch: previous.as_ref().map(|p| p.epoch).unwrap_or(0),
+                    last_sync: 0,
+                    last_error: None,
+                    peer_version: None,
+                }
+            } else {
+                let secret = req.secret.unwrap_or_default().trim().to_string();
+                cluster::validate_secret(&secret)?;
+                cluster::Cluster {
+                    role: cluster::Role::Secondary,
+                    peer_url,
+                    secret,
+                    vip: None,
+                    vrid: 51,
+                    vrrp_interface: iface,
+                    seq: 0,
+                    epoch: 0,
+                    last_sync: 0,
+                    last_error: None,
+                    peer_version: None,
+                }
+            };
+            c.peer_version = None;
+            new.cluster = Some(c);
+        }
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "mode must be primary, secondary or off",
+            ))
+        }
+    }
+    commit_unchecked(&app, &mut st, new).await?;
+    let snapshot = st.clone();
+    drop(st);
+    apply_ha(&app, &snapshot).await;
+    app.sync_notify.notify_one();
+    tracing::info!(by = %me, mode = %req.mode, "high availability configured");
+    Ok(Json(json!({ "secret": shown_secret })))
+}
+
+async fn cluster_sync_now(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    push_once(&app)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Change the role of this node (promotion bumps the epoch so that the old
+/// primary can never overwrite the new one).
+async fn set_role(app: &App, me: &str, role: cluster::Role) -> ApiResult<()> {
+    let mut st = app.state.lock().await;
+    let mut new = st.clone();
+    let c = new.cluster.as_mut().ok_or_else(|| {
+        ApiError::new(StatusCode::NOT_FOUND, "high availability is not configured")
+    })?;
+    if c.role == role {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "this node already has this role",
+        ));
+    }
+    if role == cluster::Role::Primary {
+        c.epoch += 1;
+    }
+    c.role = role;
+    commit_unchecked(app, &mut st, new).await?;
+    let snapshot = st.clone();
+    drop(st);
+    apply_ha(app, &snapshot).await;
+    app.sync_notify.notify_one();
+    tracing::info!(by = %me, ?role, "cluster role changed");
+    Ok(())
+}
+
+async fn cluster_promote(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(req): Json<CodeReq>,
+) -> ApiResult<StatusCode> {
+    let me = guard(&app, &method, &headers).await?;
+    confirm_code(&app, &me, &req.code).await?;
+    set_role(&app, &me, cluster::Role::Primary).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cluster_demote(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(req): Json<CodeReq>,
+) -> ApiResult<StatusCode> {
+    let me = guard(&app, &method, &headers).await?;
+    confirm_code(&app, &me, &req.code).await?;
+    set_role(&app, &me, cluster::Role::Secondary).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // --- Server ---------------------------------------------------------------------------------
 
 pub struct ServeOptions {
@@ -1877,6 +2292,7 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         exe: update::executable_path().context("cannot locate the cursus executable")?,
         metrics: std::sync::Mutex::new(metrics::History::load(&metrics_path)),
         metrics_path,
+        sync_notify: tokio::sync::Notify::new(),
     });
     if update::checks_enabled() {
         tokio::spawn(update_checker(app.clone()));
@@ -1885,6 +2301,11 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         tokio::spawn(expiry_enforcer(app.clone()));
     }
     tokio::spawn(metrics_sampler(app.clone()));
+    tokio::spawn(cluster_pusher(app.clone()));
+    if app.apply_enabled {
+        let st = app.state.lock().await.clone();
+        apply_ha(&app, &st).await;
+    }
     let router = router(app);
     let mut servers = tokio::task::JoinSet::new();
     let tls_cfg = match &opts.tls {

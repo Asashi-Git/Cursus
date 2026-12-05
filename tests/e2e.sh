@@ -20,7 +20,7 @@ WORK="$(mktemp -d)"
 STATE="$WORK/state.json"
 API="https://127.0.0.1:8443"
 PASS="e2e-password-1234"
-SRV_PID=""; HTTP_PID=""; REL_PID=""; HTTP6_PID=""
+SRV_PID=""; HTTP_PID=""; REL_PID=""; HTTP6_PID=""; N2_PID=""
 
 step() { printf '\n\033[1;35m==> %s\033[0m\n' "$*"; }
 fail() { E2E_FAILED=1; printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -32,7 +32,9 @@ cleanup() {
   [ -n "$HTTP6_PID" ] && kill "$HTTP6_PID" 2>/dev/null
   [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
   "$BIN" --state "$STATE" down >/dev/null 2>&1
-  ip netns del client 2>/dev/null; ip netns del lan 2>/dev/null
+  [ -n "$N2_PID" ] && kill "$N2_PID" 2>/dev/null
+  ip netns del client 2>/dev/null; ip netns del lan 2>/dev/null; ip netns del node2 2>/dev/null
+  ip link del veth-n2 2>/dev/null
   ip link del veth-lan 2>/dev/null; ip link del veth-inet 2>/dev/null
   if [ "${KEEP_LOGS:-0}" = 1 ] || [ "${E2E_FAILED:-0}" = 1 ]; then
     echo "--- server log"; cat "$WORK/serve.log" 2>/dev/null
@@ -336,6 +338,66 @@ wait_health() {
   for _ in $(seq 1 75); do curl -skf "$API/api/health" >/dev/null && return 0; sleep 0.2; done
   return 1
 }
+
+step "High availability: a second Cursus node in its own network namespace"
+"$BIN" --state "$STATE" cluster check || fail "cluster check fails while wg0 is up"
+ip netns add node2
+ip link add veth-n2 type veth peer name eth0 netns node2
+ip addr add 10.99.0.1/24 dev veth-n2 && ip link set veth-n2 up
+ip -n node2 addr add 10.99.0.2/24 dev eth0
+ip -n node2 link set eth0 up && ip -n node2 link set lo up
+ip -n node2 route add default via 10.99.0.1
+N2="$WORK/node2"
+mkdir -p "$N2"
+echo "node2-password-1234" | ip netns exec node2 "$BIN" --state "$N2/state.json" init \
+  --endpoint 172.30.0.1 --password-stdin --username second >"$N2/init.log"
+N2_SECRET="$(grep '^TOTP_SECRET=' "$N2/init.log" | cut -d= -f2)"
+ip netns exec node2 env CURSUS_UPDATE_CHECK=0 "$BIN" --state "$N2/state.json" serve \
+  --listen 10.99.0.2:8443 --no-redirect >"$N2/serve.log" 2>&1 &
+N2_PID=$!
+N2API="https://10.99.0.2:8443"
+for _ in $(seq 1 75); do curl -skf "$N2API/api/health" >/dev/null && break; sleep 0.2; done
+curl -skf "$N2API/api/health" >/dev/null || fail "second node did not start: $(cat "$N2/serve.log")"
+N=(curl -sk -b "$WORK/n2jar" -c "$WORK/n2jar" -H 'X-Cursus: 1' -H 'Content-Type: application/json')
+"${N[@]}" -f -d "{\"username\":\"second\",\"password\":\"node2-password-1234\",\"code\":\"$(oathtool --totp -b "$N2_SECRET")\"}" \
+  "$N2API/api/login" >/dev/null || fail "cannot log in on the second node"
+
+# Pair: this node becomes primary, node2 joins with the shared secret.
+"${C[@]}" -f -X PUT -d "{\"mode\":\"primary\",\"peer_url\":\"$N2API\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$API/api/cluster" >"$WORK/cluster.json" || fail "cannot enable the primary role"
+CLUSTER_SECRET="$(sed -n 's/.*"secret":"\([^"]*\)".*/\1/p' "$WORK/cluster.json")"
+[ -n "$CLUSTER_SECRET" ] || fail "no cluster secret returned"
+code=$("${N[@]}" -o /dev/null -w '%{http_code}' -X PUT -d "{\"mode\":\"secondary\",\"peer_url\":\"https://10.99.0.1:8443\",\"secret\":\"WRONG\",\"code\":\"$(oathtool --totp -b "$N2_SECRET")\"}" "$N2API/api/cluster")
+[ "$code" = 400 ] || fail "invalid secret accepted ($code)"
+"${N[@]}" -f -X PUT -d "{\"mode\":\"secondary\",\"peer_url\":\"https://10.99.0.1:8443\",\"secret\":\"$CLUSTER_SECRET\",\"code\":\"$(oathtool --totp -b "$N2_SECRET")\"}" \
+  "$N2API/api/cluster" >/dev/null || fail "cannot join as secondary"
+"${C[@]}" -f -X POST "$API/api/cluster/sync-now" >/dev/null || fail "sync to the second node failed"
+
+# The second node now runs the same WireGuard configuration.
+ip netns exec node2 wg show wg0 peers | grep -qF "$PUB" || fail "client not replicated to node2's wg0"
+[ "$(ip netns exec node2 wg show wg0 public-key)" = "$(wg show wg0 public-key)" ] || fail "server key not replicated"
+[ "$(ip netns exec node2 wg show wg0 listen-port)" = "$(wg show wg0 listen-port)" ] || fail "port not replicated"
+# Its own account is replaced by the primary's users, and it is read-only.
+code=$("${N[@]}" -o /dev/null -w '%{http_code}' "$N2API/api/peers")
+[ "$code" = 401 ] || fail "removed account still logged in on node2 ($code)"
+rm -f "$WORK/n2jar"
+"${N[@]}" -f -d "{\"username\":\"admin\",\"password\":\"$PASS\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$N2API/api/login" >/dev/null || fail "primary's admin cannot log in on node2"
+code=$("${N[@]}" -o /dev/null -w '%{http_code}' -d '{"name":"from-node2"}' "$N2API/api/peers")
+[ "$code" = 409 ] || fail "secondary accepted a change ($code)"
+# A change on the primary reaches node2 by itself.
+"${C[@]}" -f -d '{"name":"ha-client","mode":"full"}' "$API/api/peers" >"$WORK/ha.json"
+HA_PUB="$(sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p' "$WORK/ha.json")"
+for _ in $(seq 1 25); do ip netns exec node2 wg show wg0 peers | grep -qF "$HA_PUB" && break; sleep 0.2; done
+ip netns exec node2 wg show wg0 peers | grep -qF "$HA_PUB" || fail "change not pushed to node2"
+"${C[@]}" -f "$API/api/cluster" | grep -q '"last_error":null' || fail "primary reports a sync error"
+# Promotion: node2 becomes primary, this node is then refused until demoted.
+"${N[@]}" -f -X POST -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$N2API/api/cluster/promote" -o /dev/null || fail "promotion failed"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X POST "$API/api/cluster/sync-now")
+[ "$code" = 502 ] || fail "two primaries: push should be refused ($code)"
+"${C[@]}" -f -X DELETE "$API/api/peers/ha-client" -o /dev/null
+"${C[@]}" -f -X PUT -d "{\"mode\":\"off\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/cluster" >/dev/null
+kill "$N2_PID" 2>/dev/null; N2_PID=""
 
 step "Fake release server for the self-update test"
 # The "new" binary is the current one plus trailing bytes: it still runs but

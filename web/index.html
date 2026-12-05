@@ -56,6 +56,8 @@
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6h7M7.2 8.2l3.6 7.6M16.8 8.2l-3.6 7.6"/></svg>Interfaces</a>
         <a href="#settings" data-view="settings">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Paramètres</a>
+        <a href="#ha" data-view="ha">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01M12 10v4"/></svg>Haute disponibilité</a>
         <a href="#users" data-view="users">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18.5 14.9c1.5.8 2.5 2.4 3 5.1"/></svg>Utilisateurs</a>
       </nav>
@@ -92,6 +94,9 @@
       </div>
     </header>
     <main class="content">
+      <div id="replica-banner" class="callout warn hidden" role="status">
+        Nœud <strong>secondaire</strong> : lecture seule. Les modifications se font sur le primaire, qui les synchronise ici.
+      </div>
       <div id="update-banner" class="update-banner hidden" role="status">
         <div><strong>Nouvelle version disponible : <span id="banner-version"></span></strong>
           <span class="muted">Vous utilisez la version <span id="banner-current"></span>.</span></div>
@@ -288,6 +293,67 @@
         </form>
       </section>
 
+      <!-- High availability -->
+      <section id="view-ha" class="view hidden">
+        <header class="page-head">
+          <div><h2>Haute disponibilité</h2><p class="muted">Deux serveurs Cursus avec la même configuration et une IP virtuelle (VRRP) qui bascule automatiquement</p></div>
+        </header>
+
+        <div id="ha-status" class="hidden">
+          <div class="stats">
+            <div class="card stat"><span class="stat-label">Rôle de ce serveur</span><strong id="ha-role">–</strong></div>
+            <div class="card stat"><span class="stat-label">IP virtuelle</span><strong id="ha-vip" class="mono">–</strong></div>
+            <div class="card stat"><span class="stat-label">Dernière synchronisation</span><strong id="ha-sync">–</strong></div>
+            <div class="card stat"><span class="stat-label">Autre serveur</span><strong id="ha-peer" class="mono">–</strong></div>
+          </div>
+          <div id="ha-alerts"></div>
+          <div class="card">
+            <h3>Actions</h3>
+            <div class="banner-actions">
+              <button class="btn" data-action="ha-sync-now" id="ha-sync-btn" type="button">Synchroniser maintenant</button>
+              <button class="btn" data-action="ha-promote" id="ha-promote-btn" type="button">Promouvoir en primaire</button>
+              <button class="btn" data-action="ha-demote" id="ha-demote-btn" type="button">Repasser en secondaire</button>
+              <button class="btn btn-danger" data-action="ha-off" type="button">Désactiver la haute disponibilité</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="ha-setup" class="grid-2 hidden">
+          <form id="ha-primary-form" class="card form-grid">
+            <div class="span-2"><h3>Ce serveur est le primaire</h3>
+              <p class="muted">Il garde la configuration de référence et la pousse au secondaire. Un secret partagé est généré.</p></div>
+            <label class="span-2">Adresse du serveur secondaire<input name="peer_url" class="mono" placeholder="https://192.168.60.122" required></label>
+            <label>IP virtuelle (avec préfixe)<input name="vip" class="mono" placeholder="192.168.60.120/24"></label>
+            <label>Identifiant VRRP (1-255)<input name="vrid" type="number" min="1" max="255" value="51"></label>
+            <label class="span-2">Interface réseau de l'IP virtuelle (vide = automatique)<input name="vrrp_interface" class="mono" placeholder="ens18"></label>
+            <label class="span-2">Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+            <p class="form-error span-2" role="alert"></p>
+            <div class="span-2 right"><button class="btn btn-primary" type="submit">Activer en primaire</button></div>
+          </form>
+          <form id="ha-secondary-form" class="card form-grid">
+            <div class="span-2"><h3>Ce serveur rejoint un primaire</h3>
+              <p class="muted">Il reçoit toute la configuration du primaire (interfaces, clients, utilisateurs) et passe en lecture seule.</p></div>
+            <label class="span-2">Adresse du serveur primaire<input name="peer_url" class="mono" placeholder="https://192.168.60.121" required></label>
+            <label class="span-2">Secret partagé (affiché sur le primaire)<input name="secret" class="mono" autocomplete="off" required></label>
+            <label class="span-2">Interface réseau de l'IP virtuelle (vide = automatique)<input name="vrrp_interface" class="mono" placeholder="ens18"></label>
+            <label class="span-2">Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+            <p class="form-error span-2" role="alert"></p>
+            <div class="span-2 right"><button class="btn btn-primary" type="submit">Rejoindre en secondaire</button></div>
+          </form>
+        </div>
+
+        <div class="card spaced">
+          <h3>Mise en place</h3>
+          <ol class="steps">
+            <li>Installez Cursus sur le second serveur avec keepalived : <code>curl -fsSL …/install.sh | sudo CURSUS_HA=1 sh</code>, puis <code>sudo cursus init</code>.</li>
+            <li>Sur le premier serveur : « Activer en primaire » avec l'adresse du second et une IP libre du LAN comme IP virtuelle. Copiez le secret affiché.</li>
+            <li>Sur le second serveur : « Rejoindre en secondaire » avec l'adresse du premier et ce secret. La configuration arrive en quelques secondes.</li>
+            <li>Sur pfSense : redirigez le port UDP WireGuard vers l'<strong>IP virtuelle</strong>, et en mode routé faites passer la route statique du réseau VPN par cette même IP.</li>
+          </ol>
+          <p class="muted spaced">Les deux serveurs doivent pouvoir se joindre en HTTPS et échanger le protocole VRRP (IP 112). Gardez leurs horloges synchronisées (NTP).</p>
+        </div>
+      </section>
+
       <!-- Users -->
       <section id="view-users" class="view hidden">
         <header class="page-head">
@@ -449,6 +515,17 @@
         <p class="callout warn">Ce QR code ne sera plus affiché. Fermez cette fenêtre une fois scanné.</p>
       </div>
     </div>
+  </dialog>
+
+  <!-- Cluster secret, shown once -->
+  <dialog id="secret-dialog" class="modal modal-sm">
+    <header class="modal-head">
+      <h3>Secret partagé</h3>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+    </header>
+    <p class="muted">Collez ce secret sur le serveur secondaire (« Rejoindre en secondaire »). Il chiffre et authentifie la synchronisation : gardez-le privé.</p>
+    <div class="callout"><div class="row"><code id="cluster-secret" class="mono"></code>
+      <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="cluster-secret" type="button">Copier</button></div></div>
   </dialog>
 
   <!-- New interface -->

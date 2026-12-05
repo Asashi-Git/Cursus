@@ -803,6 +803,118 @@ pub fn teardown(sys: &Sys, st: &State) -> Result<()> {
     Ok(())
 }
 
+// --- High availability (keepalived / VRRP) --------------------------------------
+
+const VRRP_NFT_TABLE: &str = "cursus_ha";
+
+fn service_action(sys: &Sys, action: &str, name: &str) -> Result<String> {
+    if has_cmd("systemctl") && Path::new("/run/systemd/system").exists() {
+        if action == "restart" {
+            let _ = sys.run("systemctl", &["enable", name], None);
+        }
+        sys.run("systemctl", &[action, name], None)
+    } else if has_cmd("rc-service") {
+        if action == "restart" {
+            let _ = sys.run("rc-update", &["add", name, "default"], None);
+        }
+        sys.run("rc-service", &[name, action], None)
+    } else {
+        bail!("no service manager found to {action} {name}")
+    }
+}
+
+/// Write keepalived's configuration and (re)start it, or remove both when
+/// high availability is off. Returns warnings to show the administrator.
+pub fn apply_vrrp(
+    sys: &Sys,
+    cluster: Option<&crate::cluster::Cluster>,
+    settings: &Settings,
+    exe: &str,
+    state_path: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let conf_path = crate::cluster::KEEPALIVED_CONF;
+    let existing = std::fs::read_to_string(conf_path).ok();
+    let ours = existing
+        .as_deref()
+        .map_or(true, |c| c.starts_with(crate::cluster::MANAGED_MARK));
+    let Some(c) = cluster.filter(|c| c.vip.is_some()) else {
+        // High availability off: undo what Cursus set up, nothing else.
+        if existing.is_some() && ours {
+            let _ = service_action(sys, "stop", "keepalived");
+            let _ = sys.run("rm", &["-f", conf_path], None);
+            let _ = sys.run(
+                "iptables",
+                &["-w", "-D", "INPUT", "-p", "112", "-j", "ACCEPT"],
+                None,
+            );
+            let _ = sys.run("nft", &["delete", "table", "inet", VRRP_NFT_TABLE], None);
+        }
+        return warnings;
+    };
+    if !ours {
+        warnings.push(format!(
+            "{conf_path} is not managed by Cursus: virtual IP left untouched"
+        ));
+        return warnings;
+    }
+    if !has_cmd("keepalived") {
+        warnings.push("keepalived is not installed: run install.sh with CURSUS_HA=1".into());
+        return warnings;
+    }
+    let net = detect_net(sys, settings);
+    let iface = if c.vrrp_interface.is_empty() {
+        net.wan_interface.clone()
+    } else {
+        c.vrrp_interface.clone()
+    };
+    let src = (!net.lan_ip.is_empty()).then_some(net.lan_ip.as_str());
+    let Some(conf) = crate::cluster::keepalived_conf(c, &iface, src, exe, state_path) else {
+        return warnings;
+    };
+    if let Err(e) = sys.write_file(conf_path, &conf, true) {
+        warnings.push(format!("cannot write {conf_path}: {e}"));
+        return warnings;
+    }
+    // VRRP advertisements (IP protocol 112) must reach keepalived.
+    match resolve_backend(&settings.firewall) {
+        FirewallBackend::Iptables => {
+            if !sys.ok(
+                "iptables",
+                &["-w", "-C", "INPUT", "-p", "112", "-j", "ACCEPT"],
+            ) {
+                let _ = sys.run(
+                    "iptables",
+                    &["-w", "-I", "INPUT", "1", "-p", "112", "-j", "ACCEPT"],
+                    None,
+                );
+            }
+        }
+        FirewallBackend::Nftables => {
+            let rules = format!(
+                "table inet {VRRP_NFT_TABLE}\ndelete table inet {VRRP_NFT_TABLE}\n\
+                 table inet {VRRP_NFT_TABLE} {{\n  chain input {{\n    type filter hook input priority filter - 5; policy accept;\n    ip protocol 112 accept\n  }}\n}}\n"
+            );
+            let _ = sys.run("nft", &["-f", "-"], Some(&rules));
+        }
+        _ => {}
+    }
+    if let Err(e) = service_action(sys, "restart", "keepalived") {
+        warnings.push(format!("cannot restart keepalived: {e}"));
+    }
+    warnings
+}
+
+/// Does this node hold the virtual IP right now?
+pub fn holds_vip(sys: &Sys, vip: &ipnet::Ipv4Net) -> bool {
+    sys.query("ip", &["-4", "-o", "addr", "show"])
+        .map(|o| {
+            o.split_whitespace()
+                .any(|w| w.split('/').next() == Some(&vip.addr().to_string()))
+        })
+        .unwrap_or(false)
+}
+
 fn firewalld_running(sys: &Sys) -> bool {
     has_cmd("firewall-cmd") && sys.ok("firewall-cmd", &["--state"])
 }

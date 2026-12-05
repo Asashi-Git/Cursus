@@ -352,6 +352,9 @@ pub struct State {
     /// `users` when loading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<Admin>,
+    /// High availability with another Cursus server (None = standalone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<crate::cluster::Cluster>,
     // Single-interface layout of Cursus <= 0.7, moved into `nets` on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server_private_key: Option<String>,
@@ -430,6 +433,7 @@ impl State {
             nets: vec![Net::new(private_key, public_key, settings)],
             users: Vec::new(),
             admin: None,
+            cluster: None,
             server_private_key: None,
             server_public_key: None,
             settings: None,

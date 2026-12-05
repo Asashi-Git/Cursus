@@ -1,6 +1,6 @@
 [package]
 name = "cursus"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2021"
 description = "WireGuard server manager with a 2FA-protected web interface"
 license = "MIT"
@@ -13,6 +13,7 @@ argon2 = "0.5"
 axum = "0.8"
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
+chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 data-encoding = "2"
 hex = "0.4"

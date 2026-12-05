@@ -131,7 +131,7 @@ async function logout() {
 
 // --- Routing -------------------------------------------------------------------
 
-const VIEWS = ["dashboard", "clients", "interfaces", "settings", "users", "account"];
+const VIEWS = ["dashboard", "clients", "interfaces", "settings", "ha", "users", "account"];
 
 function route() {
   const view = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "dashboard";
@@ -142,6 +142,7 @@ function route() {
   if (view === "settings") fillSettings();
   if (view === "users") loadUsers();
   if (view === "interfaces") renderIfaces();
+  if (view === "ha") loadHa();
   refresh();
 }
 
@@ -271,6 +272,7 @@ async function refresh() {
     renderUpdate();
     if (!$("#view-dashboard").classList.contains("hidden")) loadMetrics();
     if (!$("#view-interfaces").classList.contains("hidden")) renderIfaces();
+    if (!$("#view-ha").classList.contains("hidden")) loadHa();
   } catch (err) {
     if (err.status !== 401) toast(err.message, true);
   }
@@ -302,6 +304,7 @@ function renderDashboard() {
 
   const warnings = [...(s.warnings || [])];
   if (!s.apply_enabled) warnings.push("Mode démo : la configuration réseau n'est pas appliquée (--no-apply).");
+  $("#replica-banner").classList.toggle("hidden", s.cluster_role !== "secondary");
   $("#st-warnings").innerHTML = warnings.map((w) => `<div class="callout warn">⚠ ${esc(w)}</div>`).join("");
 
   $("#routing-explain").innerHTML = s.nat
@@ -1212,6 +1215,106 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// --- High availability ---------------------------------------------------------
+
+async function loadHa() {
+  let c;
+  try {
+    c = await api("GET", "/api/cluster");
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, true);
+    return;
+  }
+  ui.cluster = c;
+  $("#ha-status").classList.toggle("hidden", !c.configured);
+  $("#ha-setup").classList.toggle("hidden", c.configured);
+  const alerts = [];
+  if (!c.keepalived) alerts.push("keepalived n'est pas installé sur ce serveur : l'IP virtuelle ne peut pas basculer (relancez install.sh avec CURSUS_HA=1).");
+  if (!c.configured) {
+    $("#ha-alerts").innerHTML = "";
+
+    if (alerts.length) toast(alerts[0], true);
+    return;
+  }
+  const primary = c.role === "primary";
+  $("#ha-role").innerHTML = primary
+    ? `Primaire <span class="badge ok">référence</span>`
+    : `Secondaire <span class="badge">lecture seule</span>`;
+  $("#ha-vip").innerHTML = c.vip
+    ? `${esc(c.vip)} <span class="badge ${c.holds_vip ? "ok" : ""}">${c.holds_vip ? "actif ici" : "sur l'autre"}</span>`
+    : "aucune";
+  $("#ha-sync").innerHTML = c.last_sync
+    ? `${ago(c.last_sync)} <span class="badge ${c.last_error ? "disabled" : "ok"}">${c.last_error ? "erreur" : "ok"}</span>`
+    : `jamais <span class="badge">${primary ? "en attente" : "attente du primaire"}</span>`;
+  $("#ha-peer").textContent = c.peer_url + (c.peer_version ? ` · v${c.peer_version}` : "");
+  if (c.last_error) alerts.push(`Dernière synchronisation en échec : ${c.last_error}`);
+  if (!c.vip && primary) alerts.push("Aucune IP virtuelle : la configuration est synchronisée mais la bascule reste manuelle.");
+  $("#ha-alerts").innerHTML = alerts.map((a) => `<div class="callout warn">⚠ ${esc(a)}</div>`).join("");
+  $("#ha-sync-btn").classList.toggle("hidden", !primary);
+  $("#ha-demote-btn").classList.toggle("hidden", !primary);
+  $("#ha-promote-btn").classList.toggle("hidden", primary);
+}
+
+function haForm(formId, mode) {
+  $(formId).addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const err = $(".form-error", f);
+    err.textContent = "";
+    const body = { mode, peer_url: f.peer_url.value.trim(), vrrp_interface: f.vrrp_interface.value.trim(), code: f.code.value.trim() };
+    if (mode === "primary") {
+      body.vip = f.vip.value.trim();
+      body.vrid = Number(f.vrid.value) || 51;
+    } else {
+      body.secret = f.secret.value.trim();
+    }
+    setBusy(f, true);
+    try {
+      const r = await api("PUT", "/api/cluster", body);
+      f.reset();
+      if (r.secret) {
+        $("#cluster-secret").textContent = r.secret;
+        $("#secret-dialog").showModal();
+      }
+      toast(mode === "primary" ? "Ce serveur est maintenant le primaire" : "Ce serveur a rejoint le primaire : la configuration arrive");
+      await loadHa();
+      refresh();
+    } catch (ex) {
+      err.textContent = ex.message;
+      f.code.value = "";
+    } finally {
+      setBusy(f, false);
+    }
+  });
+}
+haForm("#ha-primary-form", "primary");
+haForm("#ha-secondary-form", "secondary");
+
+async function haAction(action) {
+  if (action === "ha-sync-now") {
+    try {
+      await api("POST", "/api/cluster/sync-now");
+      toast("Synchronisation effectuée");
+    } catch (err) {
+      toast(err.message, true);
+    }
+    loadHa();
+    return;
+  }
+  const texts = {
+    "ha-promote": ["Promouvoir ce serveur en primaire ?", "À faire si le primaire est perdu. L'ancien primaire ne pourra plus écraser cette configuration ; il faudra le repasser en secondaire.", "Promouvoir", "POST", "/api/cluster/promote"],
+    "ha-demote": ["Repasser ce serveur en secondaire ?", "Il deviendra lecture seule et recevra la configuration de l'autre serveur.", "Repasser en secondaire", "POST", "/api/cluster/demote"],
+    "ha-off": ["Désactiver la haute disponibilité ?", "La synchronisation s'arrête et l'IP virtuelle est retirée de ce serveur (keepalived arrêté). La configuration VPN reste en place.", "Désactiver", "PUT", "/api/cluster"],
+  };
+  const [title, text, ok, method, path] = texts[action];
+  withCode(title, text, ok, async (code) => {
+    await api(method, path, method === "PUT" ? { mode: "off", code } : { code });
+    toast("Fait");
+    await loadHa();
+    refresh();
+  });
+}
+
 // --- Global actions (event delegation, CSP-friendly) ------------------------------
 
 document.addEventListener("click", (e) => {
@@ -1221,6 +1324,10 @@ document.addEventListener("click", (e) => {
   switch (action) {
     case "logout": closeUserMenu(); logout(); break;
     case "toggle-theme": toggleTheme(); break;
+    case "ha-sync-now":
+    case "ha-promote":
+    case "ha-demote":
+    case "ha-off": haAction(action); break;
     case "close-user-menu": closeUserMenu(); break;
     case "new-client": openClientDialog(null); break;
     case "new-user": openUserDialog(); break;
