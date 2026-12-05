@@ -103,8 +103,14 @@ Two Cursus servers share the same configuration and a virtual IP (VRRP, keepaliv
    second one (`https://IP`) and a free LAN IP as virtual IP. Copy the secret it shows.
 3. On the second server: *Join as secondary* with that secret. It receives the interfaces (same
    keys), the clients and the users, and becomes read-only.
-4. On the router: forward the WireGuard UDP port to the virtual IP and, in routed mode, point the
-   static route of the VPN network to that same IP.
+4. On the router, send everything to the virtual IP (see below for pfSense).
+
+The virtual IP is an extra address on the existing network card of the servers: virtual machines
+need no additional interface. Both servers must be on the same LAN and the virtual IP must be free
+(outside the DHCP range).
+
+The secondary replaces its own interfaces, clients and users with those of the primary. If it
+already serves clients, move its interfaces to the primary first (see the previous section).
 
 The primary pushes its state after every change and every 30 s, encrypted and authenticated
 (ChaCha20-Poly1305 with a key derived from the shared secret, replay protection). keepalived moves
@@ -112,6 +118,30 @@ the virtual IP within seconds if the primary goes down or loses a WireGuard inte
 primary is lost for good, use *Promote to primary* on the secondary: the old primary can no longer
 overwrite the configuration until it is turned back into a secondary. Both servers must reach each
 other over HTTPS, exchange VRRP (IP protocol 112) and keep their clocks in sync (NTP).
+
+### Router setup (pfSense)
+
+Do **not** create the virtual IP in pfSense (*Firewall › Virtual IPs*): pfSense would answer for it
+and failover would stop working. keepalived on the Cursus servers holds it; pfSense only sends
+traffic to it. In this example the servers are `192.168.60.120` and `192.168.60.121`, the virtual
+IP is `192.168.60.119`, and the VPN networks are `10.0.0.0/24` (wg0) and `10.1.0.0/24` (wg1):
+
+- *Firewall › NAT › Port Forward*: the *Redirect target IP* of every WireGuard UDP port (51820,
+  and the port of each other interface) is `192.168.60.119`. pfSense updates the linked firewall
+  rule.
+- *System › Routing › Gateways*: add a gateway `192.168.60.119` on the interface of the servers.
+  Turn gateway monitoring off, or make it monitor `192.168.60.119`.
+- *System › Routing › Static Routes*: `10.0.0.0/24` and `10.1.0.0/24` go through that gateway, not
+  through the address of one of the servers.
+
+If a port forward or a route still points to one server, the clients lose the VPN as soon as that
+server goes down. With everything pointing to the virtual IP, the secondary takes it within a few
+seconds and the clients reconnect on their own (WireGuard retries the handshake every 5 seconds).
+
+To check a failover, turn the primary off, then on the secondary:
+`ip -4 addr show | grep 192.168.60.119` shows the virtual IP and `wg show` shows recent
+handshakes. In pfSense, *Diagnostics › ARP Table* maps the virtual IP to the MAC address of the
+secondary.
 
 ## Command line
 
