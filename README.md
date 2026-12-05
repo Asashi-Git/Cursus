@@ -13,6 +13,9 @@ une interface web moderne (thème sombre) protégée par mot de passe **et** dou
 - **2FA obligatoire** : mot de passe Argon2id + code TOTP (Aegis, Google Authenticator, …),
   protection contre le rejeu des codes, blocage après 5 échecs, sessions courtes, cookies
   `HttpOnly`/`SameSite=Strict`, protection CSRF, CSP stricte, HTTPS par défaut.
+  Connexion en deux étapes (mot de passe, puis code) avec l'option « ne plus demander le
+  code sur cet appareil » pendant 1, 3, 6 ou 24 h ; le mot de passe reste toujours demandé,
+  et changer de mot de passe ou de 2FA révoque les appareils de confiance.
 - **Plusieurs interfaces WireGuard** (wg0, wg1…) : chacune avec ses clés, son port UDP, son
   réseau VPN, ses réglages, ses règles de pare-feu et ses clients.
 - **Plusieurs utilisateurs** : chaque compte a son mot de passe et sa propre 2FA, avec les mêmes
