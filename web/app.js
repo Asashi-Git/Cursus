@@ -821,6 +821,7 @@ function openUpdate() {
   $("#upd-latest").textContent = `v${u.latest}`;
   $("#upd-notes").href = u.notes_url || "#";
   $("#update-error").textContent = "";
+  $("#upd-ha").classList.toggle("hidden", ui.status?.cluster_role !== "primary");
   $("#update-ask").classList.remove("hidden");
   $("#update-progress").classList.add("hidden");
   $("#update-dialog").showModal();
@@ -832,11 +833,16 @@ $("#update-go").addEventListener("click", async () => {
   const target = ui.update?.latest;
   $("#update-ask").classList.add("hidden");
   $("#update-progress").classList.remove("hidden");
-  $("#update-step").textContent = t("Downloading and verifying the SHA-256 checksum…");
+  $("#update-step").textContent = ui.status?.cluster_role === "primary"
+    ? t("Updating the secondary server, then this one…")
+    : t("Downloading and verifying the SHA-256 checksum…");
   clearInterval(ui.timer);
   try {
     const r = await api("POST", "/api/update");
-    $("#update-step").textContent = t("Version v{v} installed. Restarting the service…", { v: r.updated_to });
+    let step = t("Version v{v} installed. Restarting the service…", { v: r.updated_to });
+    if (r.secondary_note) step += " " + t("Secondary not updated: {note}", { note: tError(r.secondary_note) });
+    $("#update-step").textContent = step;
+    if (r.secondary_note) await sleep(6000);
   } catch (err) {
     $("#update-ask").classList.remove("hidden");
     $("#update-progress").classList.add("hidden");

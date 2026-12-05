@@ -148,10 +148,40 @@ fn cipher(secret: &str) -> Result<ChaCha20Poly1305> {
     Ok(ChaCha20Poly1305::new(Key::from_slice(&key)))
 }
 
+/// Kind of sealed message. The kind is bound to the ciphertext (AAD), so a
+/// state sync can never be replayed as an update order or the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Sync,
+    Update,
+}
+
+fn aad(kind: Kind, seq: u64, ts: u64) -> String {
+    match kind {
+        // Unchanged since the first version, for nodes not yet updated.
+        Kind::Sync => format!("{seq}:{ts}"),
+        Kind::Update => format!("update:{seq}:{ts}"),
+    }
+}
+
 pub fn seal(secret: &str, seq: u64, ts: u64, plaintext: &[u8]) -> Result<Envelope> {
+    seal_kind(secret, Kind::Sync, seq, ts, plaintext)
+}
+
+pub fn open(secret: &str, env: &Envelope, now: u64, last_seq: u64) -> Result<Vec<u8>> {
+    open_kind(secret, Kind::Sync, env, now, last_seq)
+}
+
+pub fn seal_kind(
+    secret: &str,
+    kind: Kind,
+    seq: u64,
+    ts: u64,
+    plaintext: &[u8],
+) -> Result<Envelope> {
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
-    let aad = format!("{seq}:{ts}");
+    let aad = aad(kind, seq, ts);
     let data = cipher(secret)?
         .encrypt(
             Nonce::from_slice(&nonce),
@@ -171,7 +201,13 @@ pub fn seal(secret: &str, seq: u64, ts: u64, plaintext: &[u8]) -> Result<Envelop
 
 /// Check freshness and order, then decrypt. `last_seq` is the highest
 /// sequence already accepted.
-pub fn open(secret: &str, env: &Envelope, now: u64, last_seq: u64) -> Result<Vec<u8>> {
+pub fn open_kind(
+    secret: &str,
+    kind: Kind,
+    env: &Envelope,
+    now: u64,
+    last_seq: u64,
+) -> Result<Vec<u8>> {
     if now.abs_diff(env.ts) > MAX_SKEW {
         bail!("message too old or clocks out of sync (check NTP on both nodes)");
     }
@@ -183,7 +219,7 @@ pub fn open(secret: &str, env: &Envelope, now: u64, last_seq: u64) -> Result<Vec
         bail!("bad nonce");
     }
     let data = B64.decode(&env.data).context("bad payload")?;
-    let aad = format!("{}:{}", env.seq, env.ts);
+    let aad = aad(kind, env.seq, env.ts);
     cipher(secret)?
         .decrypt(
             Nonce::from_slice(&nonce),
@@ -269,6 +305,62 @@ pub struct PushAck {
     pub version: String,
     pub role: Option<Role>,
     pub vrrp_master: bool,
+    /// Random number drawn when the process starts: changes on a restart.
+    #[serde(default)]
+    pub boot: u64,
+    /// Why the last update order failed on the secondary, if it did.
+    #[serde(default)]
+    pub update_error: Option<String>,
+}
+
+/// Sent by the primary: update to the latest release (the one the primary
+/// is about to install), before the primary updates itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateOrder {
+    pub epoch: u64,
+    pub version: String,
+}
+
+/// Answer of the secondary to an update order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateAck {
+    pub version: String,
+    /// false: already on that version, nothing to do.
+    pub started: bool,
+}
+
+pub enum OrderError {
+    /// The secondary does not answer (down, network).
+    Unreachable(String),
+    /// The secondary runs a version without remote update.
+    Unsupported,
+    Refused(String),
+}
+
+pub fn send_update(peer_url: &str, env: &Envelope) -> std::result::Result<UpdateAck, OrderError> {
+    let url = format!("{}/api/cluster/update", peer_url.trim_end_matches('/'));
+    let body = serde_json::to_string(env).map_err(|e| OrderError::Refused(e.to_string()))?;
+    let agent = agent().map_err(|e| OrderError::Refused(format!("{e:#}")))?;
+    match agent
+        .post(&url)
+        .set("Content-Type", "application/json")
+        .send_string(&body)
+    {
+        Ok(resp) => {
+            let text = resp.into_string().unwrap_or_default();
+            serde_json::from_str(&text).map_err(|_| OrderError::Unsupported)
+        }
+        Err(ureq::Error::Status(404 | 405, _)) => Err(OrderError::Unsupported),
+        Err(ureq::Error::Status(_, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from))
+                .unwrap_or(body);
+            Err(OrderError::Refused(msg))
+        }
+        Err(e) => Err(OrderError::Unreachable(e.to_string())),
+    }
 }
 
 pub fn push(peer_url: &str, env: &Envelope) -> Result<PushAck> {
@@ -358,6 +450,25 @@ mod tests {
         bad.seq = 8; // AAD covers seq and ts
         assert!(open(&secret, &bad, 1010, 0).is_err(), "tampered seq");
         assert!(validate_secret("short").is_err());
+    }
+
+    #[test]
+    fn sync_and_update_messages_are_not_interchangeable() {
+        let secret = generate_secret();
+        let order = seal_kind(&secret, Kind::Update, 3, 1000, b"order").unwrap();
+        assert_eq!(
+            open_kind(&secret, Kind::Update, &order, 1000, 2).unwrap(),
+            b"order"
+        );
+        assert!(
+            open(&secret, &order, 1000, 0).is_err(),
+            "order read as sync"
+        );
+        let sync = seal(&secret, 4, 1000, b"state").unwrap();
+        assert!(
+            open_kind(&secret, Kind::Update, &sync, 1000, 0).is_err(),
+            "sync read as order"
+        );
     }
 
     #[test]

@@ -488,17 +488,17 @@ NEW_SHA="$(sha256sum "$REL/cursus-x86_64-linux" | cut -d' ' -f1)"
 echo "0000000000000000000000000000000000000000000000000000000000000000  cursus-x86_64-linux" \
   >"$REL/cursus-x86_64-linux.sha256"
 cat >"$REL/latest.json" <<EOF
-{"tag_name":"v99.0.0","html_url":"http://127.0.0.1:8900/notes","published_at":"2026-01-01T00:00:00Z",
+{"tag_name":"v99.0.0","html_url":"http://10.99.0.1:8900/notes","published_at":"2026-01-01T00:00:00Z",
  "draft":false,"prerelease":false,"assets":[
-  {"name":"cursus-x86_64-linux","browser_download_url":"http://127.0.0.1:8900/cursus-x86_64-linux"},
-  {"name":"cursus-x86_64-linux.sha256","browser_download_url":"http://127.0.0.1:8900/cursus-x86_64-linux.sha256"}]}
+  {"name":"cursus-x86_64-linux","browser_download_url":"http://10.99.0.1:8900/cursus-x86_64-linux"},
+  {"name":"cursus-x86_64-linux.sha256","browser_download_url":"http://10.99.0.1:8900/cursus-x86_64-linux.sha256"}]}
 EOF
-python3 -m http.server 8900 --bind 127.0.0.1 --directory "$REL" >/dev/null 2>&1 &
+python3 -m http.server 8900 --bind 10.99.0.1 --directory "$REL" >/dev/null 2>&1 &
 REL_PID=$!
 
 step "Restart on a copy of the binary, pointed at the fake release server"
 kill "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || true
-CURSUS_UPDATE_URL="http://127.0.0.1:8900/latest.json" \
+CURSUS_UPDATE_URL="http://10.99.0.1:8900/latest.json" \
   "$WORK/bin/cursus" --state "$STATE" serve --listen 127.0.0.1:8443 --redirect-http 127.0.0.1:8080 >>"$WORK/serve.log" 2>&1 &
 SRV_PID=$!
 wait_health || fail "server did not restart"
@@ -531,6 +531,51 @@ kill -0 "$SRV_PID" || fail "server process gone after re-exec"
 grep -q "restarting on the new version" "$WORK/serve.log" || fail "no restart logged"
 readlink "/proc/$SRV_PID/exe" | grep -qv deleted || fail "process still runs the old binary"
 ip link show wg0 >/dev/null || fail "wg0 lost during the update"
+
+step "High availability: the primary updates the secondary first"
+# A fresh second node runs a copy of the binary and sees the same fake release.
+N3="$WORK/node3"
+mkdir -p "$N3" "$WORK/bin2"
+cp "$BIN" "$WORK/bin2/cursus"
+echo "node3-password-1234" | ip netns exec node2 "$BIN" --state "$N3/state.json" init \
+  --endpoint 172.30.0.1 --password-stdin --username third >"$N3/init.log"
+N3_SECRET="$(grep '^TOTP_SECRET=' "$N3/init.log" | cut -d= -f2)"
+ip netns exec node2 env CURSUS_UPDATE_CHECK=0 CURSUS_UPDATE_URL="http://10.99.0.1:8900/latest.json" \
+  "$WORK/bin2/cursus" --state "$N3/state.json" serve --listen 10.99.0.2:8443 --no-redirect >"$N3/serve.log" 2>&1 &
+N2_PID=$!
+for _ in $(seq 1 75); do curl -skf "$N2API/api/health" >/dev/null && break; sleep 0.2; done
+curl -skf "$N2API/api/health" >/dev/null || fail "third node did not start: $(cat "$N3/serve.log")"
+rm -f "$WORK/n2jar"
+"${N[@]}" -f -d "{\"username\":\"third\",\"password\":\"node3-password-1234\",\"code\":\"$(oathtool --totp -b "$N3_SECRET")\"}" \
+  "$N2API/api/login" >/dev/null || fail "cannot log in on the third node"
+# The primary restarted with the update above: new session, new TOTP window.
+sleep $((31 - $(date +%s) % 30))
+rm -f "$WORK/jar"
+"${C[@]}" -f -d "{\"username\":\"admin\",\"password\":\"$PASS\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/login" >/dev/null \
+  || fail "login after the update refused"
+"${C[@]}" -f -X PUT -d "{\"mode\":\"primary\",\"peer_url\":\"$N2API\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$API/api/cluster" >"$WORK/cluster.json" || fail "cannot enable the primary role again"
+CLUSTER_SECRET="$(sed -n 's/.*"secret":"\([^"]*\)".*/\1/p' "$WORK/cluster.json")"
+"${N[@]}" -f -X PUT -d "{\"mode\":\"secondary\",\"peer_url\":\"https://10.99.0.1:8443\",\"secret\":\"$CLUSTER_SECRET\",\"code\":\"$(oathtool --totp -b "$N3_SECRET")\"}" \
+  "$N2API/api/cluster" >/dev/null || fail "third node cannot join as secondary"
+"${C[@]}" -f -X POST "$API/api/cluster/sync-now" >/dev/null || fail "sync to the third node failed"
+# An order that is not sealed with the cluster secret is refused.
+code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+  -d "{\"seq\":999,\"ts\":$(date +%s),\"nonce\":\"AAAAAAAAAAAAAAAA\",\"data\":\"AAAA\"}" "$N2API/api/cluster/update")
+[ "$code" = 401 ] || fail "forged update order accepted ($code)"
+cmp -s "$BIN" "$WORK/bin2/cursus" || fail "secondary binary changed by a forged order"
+# One update on the primary updates both nodes, the secondary first.
+out="$("${C[@]}" -X POST "$API/api/update")"
+echo "$out"
+grep -q '"updated_to":"99.0.0"' <<<"$out" || fail "update in high availability failed"
+grep -q '"secondary_note":null' <<<"$out" || fail "secondary skipped by the update"
+[ "$(sha256sum "$WORK/bin2/cursus" | cut -d' ' -f1)" = "$NEW_SHA" ] || fail "secondary binary not replaced"
+grep -q "update ordered by the primary" "$N3/serve.log" || fail "no update order logged on the secondary"
+grep -q "restarting on the new version" "$N3/serve.log" || fail "secondary did not restart"
+sleep 2
+wait_health || fail "primary did not come back after the update"
+curl -skf "$N2API/api/health" >/dev/null || fail "secondary did not come back after the update"
+ip netns exec node2 wg show wg0 >/dev/null || fail "secondary lost wg0 during the update"
 kill "$REL_PID" 2>/dev/null || true
 
 printf '\n\033[1;32mAll end-to-end checks passed.\033[0m\n'

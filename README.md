@@ -119,6 +119,12 @@ primary is lost for good, use *Promote to primary* on the secondary: the old pri
 overwrite the configuration until it is turned back into a secondary. Both servers must reach each
 other over HTTPS, exchange VRRP (IP protocol 112) and keep their clocks in sync (NTP).
 
+Updating from the web interface of the primary (or of the virtual IP) updates both servers: the
+primary sends the secondary an update order sealed with the shared secret, waits until the
+secondary runs the new version, then updates itself. If the secondary cannot be reached, only the
+primary is updated and the web interface says so. If the secondary fails to update, the primary is
+left as it is. `cursus update` on the command line only updates the server it runs on.
+
 ### Router setup (pfSense)
 
 Do **not** create the virtual IP in pfSense (*Firewall › Virtual IPs*): pfSense would answer for it

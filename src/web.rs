@@ -49,6 +49,10 @@ pub struct App {
     pub metrics_path: PathBuf,
     /// Wakes the cluster pusher after a change.
     pub sync_notify: tokio::sync::Notify,
+    /// Random number drawn at start: tells the primary that this node restarted.
+    pub boot: u64,
+    /// Why the last update ordered by the primary failed here.
+    pub update_error: std::sync::Mutex<Option<String>>,
 }
 
 type Shared = Arc<App>;
@@ -141,6 +145,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/metrics", get(get_metrics))
         .route("/api/cluster", get(get_cluster).put(put_cluster))
         .route("/api/cluster/sync", post(cluster_sync))
+        .route("/api/cluster/update", post(cluster_update))
         .route("/api/cluster/sync-now", post(cluster_sync_now))
         .route("/api/cluster/promote", post(cluster_promote))
         .route("/api/cluster/demote", post(cluster_demote))
@@ -2198,30 +2203,36 @@ async fn run_update(
     }
     let exe = app.exe.clone();
     tracing::info!(exe = %exe.display(), "update requested from the web interface");
+    let failed = |msg: String| {
+        app.updating.store(false, Ordering::SeqCst);
+        tracing::error!("update failed: {msg}");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("update failed: {msg}"),
+        )
+    };
+    // In high availability the secondary goes first: it then accepts the
+    // state of the updated primary, whatever changed in its format.
+    let latest = tokio::task::spawn_blocking(update::fetch_latest)
+        .await
+        .map_err(|e| failed(e.to_string()))?
+        .map_err(|e| failed(format!("{e:#}")))?;
+    if !update::is_newer(&latest.version, update::CURRENT) {
+        return Err(failed(format!("already up to date ({})", update::CURRENT)));
+    }
+    let secondary = update_secondary(&app, &latest.version)
+        .await
+        .map_err(|e| failed(format!("this server was not updated: {e}")))?;
     let result = tokio::task::spawn_blocking(move || update::install_latest(&exe))
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let version = match result {
-        Ok(v) => v,
-        Err(e) => {
-            app.updating.store(false, Ordering::SeqCst);
-            tracing::error!("update failed: {e:#}");
-            return Err(ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("update failed: {e:#}"),
-            ));
-        }
-    };
-    // Answer first, then restart on the new binary (same PID, same arguments).
-    let exe = app.exe.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        tracing::info!("restarting on the new version");
-        if let Err(e) = update::reexec(&exe) {
-            tracing::error!("restart failed: {e:#}; restart the service manually");
-        }
-    });
-    Ok(Json(json!({ "updated_to": version, "restarting": true })))
+        .map_err(|e| failed(e.to_string()))?;
+    let version = result.map_err(|e| failed(format!("{e:#}")))?;
+    restart_after_update(&app);
+    Ok(Json(json!({
+        "updated_to": version,
+        "restarting": true,
+        "secondary_note": secondary,
+    })))
 }
 
 // --- Metrics --------------------------------------------------------------------------------
@@ -2356,7 +2367,7 @@ async fn cluster_pusher(app: Shared) {
     }
 }
 
-async fn push_once(app: &App) -> Result<()> {
+async fn push_once(app: &App) -> Result<Option<cluster::PushAck>> {
     let (env, peer_url) = {
         let mut st = app.state.lock().await;
         let Some(c) = st
@@ -2364,7 +2375,7 @@ async fn push_once(app: &App) -> Result<()> {
             .clone()
             .filter(|c| c.role == cluster::Role::Primary)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let replica = cluster::Replica {
             format: STATE_FORMAT,
@@ -2396,7 +2407,7 @@ async fn push_once(app: &App) -> Result<()> {
         }
     }
     let _ = st.save(&app.state_path);
-    result.map(|_| ())
+    result.map(Some)
 }
 
 /// Secondary side: receive a sealed replica from the primary.
@@ -2481,7 +2492,186 @@ async fn cluster_sync(
         version: update::CURRENT.to_string(),
         role: Some(cluster::Role::Secondary),
         vrrp_master,
+        boot: app.boot,
+        update_error: app
+            .update_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
     }))
+}
+
+/// Secondary side: update ordered by the primary (sealed with the cluster
+/// secret, same replay protection as the state sync). Answers at once and
+/// installs in the background; the primary then waits for the restart.
+async fn cluster_update(
+    AxState(app): AxState<Shared>,
+    Json(env): Json<cluster::Envelope>,
+) -> ApiResult<Json<cluster::UpdateAck>> {
+    let order: cluster::UpdateOrder = {
+        let mut st = app.state.lock().await;
+        let c = st.cluster.clone().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "high availability is not configured")
+        })?;
+        let plain = cluster::open_kind(&c.secret, cluster::Kind::Update, &env, state::now(), 0)
+            .map_err(|e| ApiError::new(StatusCode::UNAUTHORIZED, format!("{e:#}")))?;
+        let order: cluster::UpdateOrder = serde_json::from_slice(&plain)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("bad order: {e}")))?;
+        if c.role == cluster::Role::Primary {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "this node is the primary: demote one of the two nodes",
+            ));
+        }
+        if order.epoch < c.epoch {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "stale primary (it was replaced by a promotion): demote it",
+            ));
+        }
+        if order.epoch == c.epoch && env.seq <= c.seq {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "replayed or out-of-order message",
+            ));
+        }
+        if let Some(cl) = st.cluster.as_mut() {
+            cl.seq = env.seq;
+        }
+        st.save(&app.state_path)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        order
+    };
+    if !update::is_newer(&order.version, update::CURRENT) {
+        return Ok(Json(cluster::UpdateAck {
+            version: update::CURRENT.to_string(),
+            started: false,
+        }));
+    }
+    if app.updating.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "an update is already running",
+        ));
+    }
+    *app.update_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    tracing::info!(to = %order.version, "update ordered by the primary");
+    let bg = app.clone();
+    tokio::spawn(async move {
+        let exe = bg.exe.clone();
+        match tokio::task::spawn_blocking(move || update::install_latest(&exe)).await {
+            Ok(Ok(_)) => restart_after_update(&bg),
+            Ok(Err(e)) => {
+                tracing::error!("update ordered by the primary failed: {e:#}");
+                *bg.update_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
+                bg.updating.store(false, Ordering::SeqCst);
+            }
+            Err(e) => {
+                *bg.update_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                bg.updating.store(false, Ordering::SeqCst);
+            }
+        }
+    });
+    Ok(Json(cluster::UpdateAck {
+        version: update::CURRENT.to_string(),
+        started: true,
+    }))
+}
+
+/// Primary side, before updating itself: have the secondary install the same
+/// release and wait until it runs again. Returns a note for the administrator
+/// when the secondary was skipped (down, or too old for remote updates).
+async fn update_secondary(app: &App, version: &str) -> std::result::Result<Option<String>, String> {
+    let is_primary = app
+        .state
+        .lock()
+        .await
+        .cluster
+        .as_ref()
+        .is_some_and(|c| c.role == cluster::Role::Primary);
+    if !is_primary {
+        return Ok(None);
+    }
+    // Restart marker of the secondary before the order.
+    let before = push_once(app).await.ok().flatten().map_or(0, |a| a.boot);
+    let (sent, peer_url) = {
+        // The lock is held until the order is delivered, so that no state
+        // push takes a newer sequence number in between.
+        let mut st = app.state.lock().await;
+        let Some(c) = st.cluster.clone() else {
+            return Ok(None);
+        };
+        let order = cluster::UpdateOrder {
+            epoch: c.epoch,
+            version: version.to_string(),
+        };
+        let seq = c.seq + 1;
+        let plain = serde_json::to_vec(&order).map_err(|e| e.to_string())?;
+        let env = cluster::seal_kind(&c.secret, cluster::Kind::Update, seq, state::now(), &plain)
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some(cl) = st.cluster.as_mut() {
+            cl.seq = seq;
+        }
+        st.save(&app.state_path).map_err(|e| format!("{e:#}"))?;
+        let url = c.peer_url.clone();
+        let sent = tokio::task::spawn_blocking(move || cluster::send_update(&url, &env))
+            .await
+            .map_err(|e| e.to_string())?;
+        (sent, c.peer_url)
+    };
+    match sent {
+        Ok(ack) if !ack.started => {
+            tracing::info!(version = %ack.version, "secondary already up to date");
+            return Ok(None);
+        }
+        Ok(_) => {}
+        Err(cluster::OrderError::Unreachable(e)) => {
+            tracing::warn!("secondary unreachable, not updated: {e}");
+            return Ok(Some(format!(
+                "the secondary ({peer_url}) could not be reached: update it once it is back"
+            )));
+        }
+        Err(cluster::OrderError::Unsupported) => {
+            return Ok(Some(
+                "the secondary runs a version without remote update: update it by hand this once"
+                    .to_string(),
+            ))
+        }
+        Err(cluster::OrderError::Refused(e)) => {
+            return Err(format!("the secondary refused the update: {e}"))
+        }
+    }
+    tracing::info!(%version, "secondary is updating, waiting for its restart");
+    for _ in 0..90 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let Ok(Some(ack)) = push_once(app).await else {
+            continue; // restarting
+        };
+        if let Some(e) = ack.update_error {
+            return Err(format!("the secondary could not update: {e}"));
+        }
+        if ack.boot != before && ack.boot != 0 {
+            tracing::info!(version = %ack.version, "secondary restarted");
+            return Ok(None);
+        }
+    }
+    Err(
+        "the secondary did not come back within 3 minutes: check `systemctl status cursus` on it"
+            .into(),
+    )
+}
+
+/// Answer the request first, then restart on the new binary (same PID, same
+/// arguments).
+fn restart_after_update(app: &App) {
+    let exe = app.exe.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        tracing::info!("restarting on the new version");
+        if let Err(e) = update::reexec(&exe) {
+            tracing::error!("restart failed: {e:#}; restart the service manually");
+        }
+    });
 }
 
 async fn get_cluster(
@@ -2743,6 +2933,8 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         metrics: std::sync::Mutex::new(metrics::History::load(&metrics_path)),
         metrics_path,
         sync_notify: tokio::sync::Notify::new(),
+        boot: rand::random::<u64>() | 1,
+        update_error: std::sync::Mutex::new(None),
     });
     if update::checks_enabled() {
         tokio::spawn(update_checker(app.clone()));
