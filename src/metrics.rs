@@ -1,10 +1,11 @@
 //! Server metrics history: CPU, memory, active VPN connections, traffic.
 //!
-//! A sample is taken every 10 s and kept at three resolutions so that every
+//! A sample is taken every 10 s and kept at four resolutions so that every
 //! dashboard range stays small:
 //!   - 10 s points for 1 hour   (360 points)
 //!   - 1 min averages for 24 h  (1440 points, also used for 12 h)
 //!   - 10 min averages for 7 d  (1008 points)
+//!   - 1 h averages for 92 d    (2208 points, for 1 and 3 months)
 //!
 //! The history is saved next to the state file so it survives restarts.
 
@@ -100,6 +101,8 @@ pub enum Range {
     HalfDay,
     Day,
     Week,
+    Month,
+    Quarter,
 }
 
 impl Range {
@@ -109,6 +112,8 @@ impl Range {
             "12h" => Some(Range::HalfDay),
             "24h" => Some(Range::Day),
             "7d" => Some(Range::Week),
+            "30d" => Some(Range::Month),
+            "90d" => Some(Range::Quarter),
             _ => None,
         }
     }
@@ -119,8 +124,39 @@ impl Range {
             Range::HalfDay => 12 * 3600,
             Range::Day => 24 * 3600,
             Range::Week => 7 * 24 * 3600,
+            Range::Month => 30 * 24 * 3600,
+            Range::Quarter => 90 * 24 * 3600,
         }
     }
+}
+
+/// Hourly tier: 92 days, enough for the 3 months view.
+fn long_tier() -> Tier {
+    Tier::new(3600, 92 * 24)
+}
+
+/// Average points into one point per `step` seconds (oldest first).
+fn downsample(points: &VecDeque<Point>, step: u64) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::new();
+    let mut n = 0.0;
+    for p in points {
+        let start = p.t - p.t % step;
+        match out.last_mut() {
+            Some(last) if last.t == start => {
+                n += 1.0;
+                last.cpu += (p.cpu - last.cpu) / n as f32;
+                last.mem = (last.mem as f64 + (p.mem as f64 - last.mem as f64) / n) as u64;
+                last.online += (p.online - last.online) / n as f32;
+                last.rx += (p.rx - last.rx) / n;
+                last.tx += (p.tx - last.tx) / n;
+            }
+            _ => {
+                n = 1.0;
+                out.push(Point { t: start, ..*p });
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +164,8 @@ pub struct History {
     fine: Tier,
     mid: Tier,
     coarse: Tier,
+    #[serde(default = "long_tier")]
+    long: Tier,
     #[serde(default)]
     pub mem_total: u64,
     #[serde(default)]
@@ -144,6 +182,7 @@ impl Default for History {
             fine: Tier::new(SAMPLE_SECS, 360),
             mid: Tier::new(60, 1440),
             coarse: Tier::new(600, 1008),
+            long: long_tier(),
             mem_total: 0,
             cpus: 0,
             last_cpu: None,
@@ -168,10 +207,27 @@ pub struct Reading {
 
 impl History {
     pub fn load(path: &Path) -> History {
-        std::fs::read_to_string(path)
+        let mut h: History = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        h.seed_long();
+        h
+    }
+
+    /// History saved by a version without the hourly tier: start it from
+    /// the 7 days already recorded instead of from nothing.
+    fn seed_long(&mut self) {
+        if self.long.points.is_empty() && self.long.bucket.is_none() {
+            let step = self.long.step;
+            let current = self.coarse.points.back().map(|p| p.t - p.t % step);
+            for p in downsample(&self.coarse.points, step) {
+                // The current hour stays open and is averaged from new samples.
+                if Some(p.t) != current {
+                    self.long.push_point(p);
+                }
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -214,6 +270,7 @@ impl History {
         self.fine.add(p);
         self.mid.add(p);
         self.coarse.add(p);
+        self.long.add(p);
         p
     }
 
@@ -227,6 +284,7 @@ impl History {
             Range::Hour => &self.fine,
             Range::HalfDay | Range::Day => &self.mid,
             Range::Week => &self.coarse,
+            Range::Month | Range::Quarter => &self.long,
         };
         let from = now.saturating_sub(range.seconds());
         let points = tier
@@ -357,7 +415,34 @@ mod tests {
         let (step, week) = h.range(Range::Week, now);
         assert_eq!(step, 600);
         assert_eq!(week.len(), 11);
-        assert!(Range::parse("30d").is_none());
+        let (step, month) = h.range(Range::Month, now);
+        assert_eq!(step, 3600);
+        // Two hours from a 10 min boundary span three clock hours: two
+        // closed, the last one still open.
+        assert_eq!(month.len(), 2);
+        assert!((month[1].cpu - 50.0).abs() < 0.01);
+        assert_eq!(Range::parse("90d"), Some(Range::Quarter));
+        assert_eq!(Range::Quarter.seconds(), 90 * 86_400);
+        assert!(Range::parse("1y").is_none());
+    }
+
+    #[test]
+    fn older_history_seeds_the_hourly_tier() {
+        let mut h = History::default();
+        let t0 = 1_700_000_000 - 1_700_000_000 % 3600;
+        // Three hours of 10 min points, as saved by a version without months.
+        for i in 0..18u64 {
+            h.coarse.push_point(Point {
+                t: t0 + i * 600,
+                online: (i / 6) as f32,
+                ..Default::default()
+            });
+        }
+        h.long = long_tier();
+        h.seed_long();
+        let hours: Vec<f32> = h.long.points.iter().map(|p| p.online).collect();
+        assert_eq!(hours, vec![0.0, 1.0], "last hour left open");
+        assert_eq!(h.long.points[1].t, t0 + 3600);
     }
 
     #[test]

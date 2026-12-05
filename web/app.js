@@ -337,17 +337,42 @@ function renderDashboard() {
   if (!s) return;
   $("#st-online").textContent = `${s.peers_online} / ${s.peers_total}`;
   const ifs = s.interfaces || [s];
-  if (ifs.length > 1) {
+  // Up to 3 interfaces are listed one by one; beyond that, a summary.
+  const listed = ifs.length <= 3;
+  $("#st-iface-label").textContent = t(ifs.length > 1 ? "Interfaces" : "Interface");
+  $("#st-endpoint-label").textContent = t(ifs.length > 1 ? "Endpoints" : "Endpoint");
+  $("#st-iface").classList.toggle("stat-list", listed && ifs.length > 1);
+  $("#st-endpoint").classList.toggle("stat-list", listed && ifs.length > 1);
+  if (listed) {
+    $("#st-iface").innerHTML = ifs.map((i) => {
+      const label = i.enabled === false ? "stopped" : i.up ? "up" : "down";
+      return `<span class="stat-line"><span>${esc(i.interface)}</span> <span class="badge ${i.up ? "up" : "down"}">${esc(t(label))}</span></span>`;
+    }).join("");
+    $("#st-endpoint").innerHTML = ifs.map((i) => ifs.length > 1
+      ? `<span class="stat-line"><span class="muted">${esc(i.interface)}</span> ${esc(`${i.endpoint}:${i.listen_port}`)}</span>`
+      : esc(`${i.endpoint}:${i.listen_port}`)).join("");
+  } else {
     const up = ifs.filter((i) => i.up).length;
     // Green when every interface that should run is up; stopped ones do not count.
     const wanted = ifs.filter((i) => i.enabled !== false).length;
-    $("#st-iface").innerHTML = `${ifs.length} interfaces <span class="badge ${up >= wanted && up > 0 ? "up" : "down"}">${esc(t("{n} up", { n: up }))}</span>`;
+    $("#st-iface").innerHTML = `${esc(t("{n} interfaces", { n: ifs.length }))} <span class="badge ${up >= wanted && up > 0 ? "up" : "down"}">${esc(t("{n} up", { n: up }))}</span>`;
+    const hosts = [...new Set(ifs.map((i) => i.endpoint))];
+    $("#st-endpoint").textContent = hosts.length === 1
+      ? `${hosts[0]} · ${t("{n} UDP ports", { n: ifs.length })}`
+      : t("{n} endpoints", { n: ifs.length });
+  }
+  $("#st-host").textContent = s.hostname || "–";
+  const role = $("#st-role");
+  if (s.cluster_role) {
+    const active = s.holds_vip;
+    role.className = `badge ${active ? "up" : ""}`;
+    role.textContent = `${t(s.cluster_role)} · ${t(active ? "active" : "standby")}`;
+    role.title = t(active ? "This server holds the virtual IP" : "The other server holds the virtual IP");
   } else {
-    const label = s.enabled === false ? "stopped" : s.up ? "up" : "down";
-    $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "up" : "down"}">${esc(t(label))}</span>`;
+    role.className = "";
+    role.textContent = "";
   }
   $("#st-mode").textContent = s.nat ? "NAT" : t("Routed");
-  $("#st-endpoint").textContent = `${s.endpoint}:${s.listen_port}`;
   $("#st-cidr").textContent = s.vpn_cidr;
   $("#st-server-ip").textContent = s.ipv6 ? `${s.server_ip} · ${s.server_ip6}` : s.server_ip;
   $("#st-ipv6").textContent = s.ipv6 ? `${s.vpn_cidr6} (${s.nat6 ? "NAT66" : t("routed")})` : t("off");
@@ -871,7 +896,7 @@ $("#update-go").addEventListener("click", async () => {
 // 10% area wash, end dot with a surface ring, hairline grid, crosshair tooltip
 // on pointer and keyboard, and a table view for every chart.
 
-const RANGES = ["1h", "12h", "24h", "7d"];
+const RANGES = ["1h", "12h", "24h", "7d", "30d", "90d"];
 ui.range = RANGES.includes(localStorage.getItem("cursus-range")) ? localStorage.getItem("cursus-range") : "1h";
 ui.metrics = null;
 
@@ -927,6 +952,7 @@ const CHARTS = {
 
 function timeTick(t) {
   const d = new Date(t * 1000);
+  if (ui.range === "30d" || ui.range === "90d") return d.toLocaleDateString(LOCALE, { day: "numeric", month: "short" });
   return ui.range === "7d"
     ? d.toLocaleDateString(LOCALE, { weekday: "short", day: "numeric" })
     : d.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
@@ -1167,7 +1193,8 @@ async function renderIfaces() {
       const power = stopped
         ? `<button class="btn btn-ghost btn-sm" data-action="start-interface" data-name="${n}">${esc(t("Start"))}</button>`
         : `<button class="btn btn-ghost btn-sm" data-action="stop-interface" data-name="${n}">${esc(t("Stop"))}</button>`;
-      const exp = `<button class="btn btn-ghost btn-sm" data-action="export-interface" data-name="${n}">${esc(t("Export"))}</button>`;
+      const exp = `<button class="btn btn-ghost btn-sm" data-action="rename-interface" data-name="${n}">${esc(t("Rename"))}</button> `
+        + `<button class="btn btn-ghost btn-sm" data-action="export-interface" data-name="${n}">${esc(t("Export"))}</button>`;
       const del = ui.ifaces.length > 1
         ? `<button class="btn btn-danger btn-sm" data-action="delete-interface" data-name="${n}">${esc(t("Delete"))}</button>`
         : "";
@@ -1180,6 +1207,33 @@ async function renderIfaces() {
         <td class="right">${power} ${exp} ${del}</td></tr>`;
     })
     .join("");
+}
+
+function openRenameDialog(name) {
+  const f = $("#rename-form");
+  f.reset();
+  $("#rename-old").textContent = name;
+  $("#rename-error").textContent = "";
+  f.name.value = name;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const to = f.name.value.trim();
+    setBusy(f, true);
+    try {
+      await api("PATCH", `/api/interfaces/${encodeURIComponent(name)}`, { name: to, code: f.code.value.trim() });
+      $("#rename-dialog").close();
+      toast(t("{old} renamed to {name}", { old: name, name: to }));
+      await refresh();
+      renderIfaces();
+    } catch (err) {
+      $("#rename-error").textContent = tError(err.message);
+      f.code.value = "";
+    } finally {
+      setBusy(f, false);
+    }
+  };
+  $("#rename-dialog").showModal();
+  f.name.select();
 }
 
 function openIfaceDialog() {
@@ -1547,6 +1601,7 @@ document.addEventListener("click", (e) => {
     case "toggle-theme": toggleTheme(); break;
     case "toggle-lang": toggleLang(); break;
     case "export-interface": openExportDialog(name); break;
+    case "rename-interface": openRenameDialog(name); break;
     case "stop-interface": stopIface(name); break;
     case "start-interface": startIface(name); break;
     case "import-interface": openImportDialog(); break;

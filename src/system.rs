@@ -557,7 +557,11 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
     }
     remove_legacy_firewall(sys);
 
-    // 2. Each interface.
+    // 2. Interfaces set up earlier but gone from the state (renamed, or
+    // removed on the primary of a high availability pair).
+    remove_orphans(sys, st);
+
+    // 3. Each interface.
     let mut backend = resolve_backend(&first.firewall);
     for n in &st.nets {
         if !n.enabled {
@@ -775,10 +779,61 @@ fn remove_legacy_firewall(sys: &Sys) {
     }
 }
 
+/// Names of the interfaces Cursus configured (one runtime file each in
+/// /run/cursus) that the state no longer has. Interfaces created by other
+/// tools have no such file and are never touched.
+fn orphan_interfaces(runtime_files: &[String], st: &State) -> Vec<String> {
+    runtime_files
+        .iter()
+        .filter_map(|f| f.strip_suffix(".conf"))
+        .filter(|name| crate::state::validate_iface_name(name).is_ok())
+        .filter(|name| st.net(name).is_none())
+        .map(String::from)
+        .collect()
+}
+
+fn remove_orphans(sys: &Sys, st: &State) {
+    let files: Vec<String> = std::fs::read_dir(RUNTIME_DIR)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(template) = st.nets.first() else {
+        return;
+    };
+    for name in orphan_interfaces(&files, st) {
+        tracing::info!(iface = %name, "removing an interface that is no longer configured");
+        let mut gone = template.clone();
+        gone.settings.interface = name;
+        let _ = teardown_net(sys, &gone);
+    }
+}
+
+/// Host name of this server (shown on the dashboard).
+pub fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "?".into())
+}
+
+/// A network interface of that name exists on the host.
+pub fn link_exists(sys: &Sys, name: &str) -> bool {
+    sys.ok("ip", &["link", "show", "dev", name])
+}
+
 /// Remove one interface and its firewall rules.
 pub fn teardown_net(sys: &Sys, st: &Net) -> Result<()> {
     let iface = st.settings.interface.as_str();
     let _ = sys.run("ip", &["link", "del", "dev", iface], None);
+    if !sys.dry_run {
+        let _ = std::fs::remove_file(format!("{RUNTIME_DIR}/{iface}.conf"));
+    }
     match resolve_backend(&st.settings.firewall) {
         FirewallBackend::Nftables => {
             let table = fw_names(iface).nft_table;
@@ -1249,6 +1304,19 @@ pub fn route_hint(s: &Settings, lan_ip: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_interfaces_cursus_configured_are_orphans() {
+        let mut s = State::new("k".into(), "p".into(), Settings::default());
+        let mut wg1 = s.nets[0].clone();
+        wg1.settings.interface = "wg1".into();
+        s.nets.push(wg1);
+        let files: Vec<String> = ["wg0.conf", "wg1.conf", "old7.conf", "notes.txt", "Bad.conf"]
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        assert_eq!(orphan_interfaces(&files, &s), vec!["old7".to_string()]);
+    }
 
     #[test]
     fn keepalived_package_sample_is_recognized() {

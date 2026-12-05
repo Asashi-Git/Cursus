@@ -22,7 +22,7 @@ Clients
 Server
 - Several WireGuard interfaces (wg0, wg1...), each with its own keys, UDP port, VPN network,
   settings, firewall rules and clients. An interface can be stopped from the web interface (its
-  clients are kept) and started again.
+  clients are kept) and started again, or renamed.
 - Routed mode by default: client traffic leaves the server with the client's VPN IP (`10.0.0.x`),
   so rules on your firewall (pfSense or other) can target each client. NAT is available as an option.
 - Optional IPv6 inside the tunnel: random ULA prefix, each client gets the IPv6 address matching its
@@ -33,12 +33,15 @@ Server
   (Argon2id, ChaCha20-Poly1305), and import it on another Cursus server. Clients keep working once
   the endpoint points to the new server. Both operations ask for the 2FA code.
 - High availability between two servers (see below).
-- Charts of active connections, CPU, memory and VPN throughput over 1 h, 12 h, 24 h or 7 days.
+- Charts of active connections, CPU, memory and VPN throughput over 1 h, 12 h, 24 h, 7 days,
+  1 month or 3 months.
 - Self-update from the web interface: the binary comes from the GitHub releases and its SHA-256
   checksum is checked before it replaces the running one.
 
 Web interface
 - English or French, light or dark theme.
+- The dashboard shows the host name of the server answering and, in high availability, its role
+  and whether it holds the virtual IP.
 - Several user accounts with the same rights, each with its own password and TOTP secret.
 - Sign-in in two steps (password, then code). The code can be skipped on a trusted device for
   1, 3, 6 or 24 hours; changing the password or the 2FA revokes trusted devices.

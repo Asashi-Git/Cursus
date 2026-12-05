@@ -128,7 +128,7 @@ pub fn router(app: Shared) -> Router {
         )
         .route(
             "/api/interfaces/{iface}",
-            axum::routing::delete(delete_interface),
+            axum::routing::delete(delete_interface).patch(rename_interface),
         )
         .route("/api/interfaces/{iface}/export", post(export_interface))
         .route("/api/interfaces/{iface}/state", post(set_interface_state))
@@ -891,6 +891,13 @@ async fn status(
         "forwarding": forwarding,
         "apply_enabled": app.apply_enabled,
         "cluster_role": st.cluster.as_ref().map(|c| c.role),
+        "hostname": system::hostname(),
+        // Reached through the virtual IP, this is the server answering now.
+        "holds_vip": st
+            .cluster
+            .as_ref()
+            .and_then(|c| c.vip)
+            .is_some_and(|v| tokio::task::block_in_place(|| system::holds_vip(&app.sys, &v))),
         "peers_total": total,
         "peers_online": online,
     });
@@ -1605,6 +1612,61 @@ struct NewIfaceReq {
     vpn_cidr: Option<String>,
     /// TOTP code of the user performing the action.
     code: String,
+}
+
+#[derive(Deserialize)]
+struct RenameIfaceReq {
+    name: String,
+    /// TOTP code of the user performing the action.
+    code: String,
+}
+
+/// Rename an interface. Keys, port, network and clients stay the same: the
+/// interface is recreated under its new name and clients reconnect by
+/// themselves within seconds.
+async fn rename_interface(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(iface): UrlPath<String>,
+    Json(req): Json<RenameIfaceReq>,
+) -> ApiResult<StatusCode> {
+    let me = guard(&app, &method, &headers).await?;
+    confirm_code(&app, &me, &req.code).await?;
+    let name = req.name.trim();
+    let mut st = app.state.lock().await;
+    if st.net(&iface).is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("unknown interface {iface:?}"),
+        ));
+    }
+    if name == iface {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "the new name is the current name",
+        ));
+    }
+    state::validate_iface_name(name)?;
+    if st.net(name).is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("interface {name} already exists"),
+        ));
+    }
+    if app.apply_enabled && tokio::task::block_in_place(|| system::link_exists(&app.sys, name)) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("a network interface named {name} already exists on this server"),
+        ));
+    }
+    let mut new = st.clone();
+    if let Some(n) = new.nets.iter_mut().find(|n| n.name() == iface) {
+        n.settings.interface = name.to_string();
+    }
+    commit(&app, &mut st, new).await?;
+    tracing::info!(by = %me, from = %iface, to = %name, "interface renamed");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Next free "wgN" name, UDP port and 10.N.0.0/24 network.

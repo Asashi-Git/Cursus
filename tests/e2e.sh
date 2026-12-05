@@ -370,8 +370,31 @@ echo "LAN host saw through the imported wg1: ${src:-nothing}"
 [ "$src" = "10.1.0.2" ] || fail "client of the imported wg1: expected 10.1.0.2, got '$src'"
 code=$(import_wg1 "e2e export passphrase")
 [ "$code" = 400 ] || fail "same interface imported twice ($code)"
+
+step "Rename an interface: wg1 becomes wglab, its client keeps working"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PATCH -d '{"name":"wglab","code":"000000"}' "$API/api/interfaces/wg1")
+[ "$code" = 403 ] || fail "rename without the right 2FA code ($code)"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PATCH -d "{\"name\":\"wg0\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wg1")
+[ "$code" = 400 ] || fail "rename onto an existing interface accepted ($code)"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PATCH -d "{\"name\":\"veth-lan\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wg1")
+[ "$code" = 400 ] || fail "invalid name accepted ($code)"
+"${C[@]}" -f -o /dev/null -X PATCH -d "{\"name\":\"wglab\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$API/api/interfaces/wg1" || fail "rename refused"
+if ip link show wg1 >/dev/null 2>&1; then fail "wg1 still on the host after the rename"; fi
+if iptables -S 2>/dev/null | grep -q CURSUS-FWD-wg1; then fail "firewall chain of wg1 left after the rename"; fi
+[ "$(wg show wglab listen-port)" = 51821 ] || fail "wglab does not listen on 51821"
+wg show wglab peers | grep -qF "$BOB_PUB" || fail "client not loaded in wglab"
+iptables -S CURSUS-FWD-wglab | grep -q -- '-i wglab -j ACCEPT' || fail "wglab firewall chain missing"
+for _ in $(seq 10); do
+  src="$(ip netns exec client curl -s --max-time 5 --interface 10.1.0.2 http://192.168.100.2:8000/ || true)"
+  [ "$src" = "10.1.0.2" ] && break
+  sleep 3
+done
+echo "LAN host saw through wglab: ${src:-nothing}"
+[ "$src" = "10.1.0.2" ] || fail "client broken by the rename: expected 10.1.0.2, got '$src'"
+"${C[@]}" "$API/api/peers" | grep -q '"interface":"wglab"' || fail "API still lists the client under wg1"
 "${C[@]}" -f -X DELETE "$API/api/peers/bob-lab" -o /dev/null
-code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wg1")
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wglab")
 [ "$code" = 204 ] || fail "imported interface not deleted ($code)"
 ip -n client link del wgc2
 ip -n client rule del from 10.1.0.2 table 101

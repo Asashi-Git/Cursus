@@ -219,6 +219,11 @@ details summary:hover { color: var(--text); }
 .stat-label { color: var(--muted); font-size: 13px; font-weight: 500; }
 .stat strong { font-size: 20px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stat strong.mono { font-size: 14px; padding-top: 5px; }
+.stat strong.stat-list { display: flex; flex-direction: column; gap: 4px; font-size: 14px; padding-top: 2px; }
+.stat-line { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stat strong.stat-list .badge { font-size: 11px; }
+.server-id { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.server-id .muted { font-size: 13px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .kv { display: grid; grid-template-columns: 150px 1fr; gap: 9px 12px; margin: 0; }
 .kv dt { color: var(--muted); }

@@ -142,12 +142,15 @@
       <section id="view-dashboard" class="view">
         <header class="page-head">
           <div><h2>Dashboard</h2><p class="muted">WireGuard relay status</p></div>
+          <div class="server-id" id="server-id" title="Host name of the server answering this page">
+            <span class="muted">Server</span> <strong id="st-host" class="mono">–</strong> <span id="st-role"></span>
+          </div>
         </header>
         <div class="stats">
           <div class="card stat"><span class="stat-label">Clients online</span><strong id="st-online">–</strong></div>
-          <div class="card stat"><span class="stat-label">Interface</span><strong id="st-iface">–</strong></div>
+          <div class="card stat"><span class="stat-label" id="st-iface-label">Interface</span><strong id="st-iface">–</strong></div>
           <div class="card stat"><span class="stat-label">Exit mode</span><strong id="st-mode">–</strong></div>
-          <div class="card stat"><span class="stat-label">Endpoint</span><strong id="st-endpoint" class="mono">–</strong></div>
+          <div class="card stat"><span class="stat-label" id="st-endpoint-label">Endpoint</span><strong id="st-endpoint" class="mono">–</strong></div>
         </div>
         <div id="st-warnings"></div>
         <section class="metrics" aria-labelledby="metrics-title">
@@ -158,6 +161,8 @@
               <button type="button" role="radio" data-range="12h">12 h</button>
               <button type="button" role="radio" data-range="24h">24 h</button>
               <button type="button" role="radio" data-range="7d">7 d</button>
+              <button type="button" role="radio" data-range="30d">1 mo</button>
+              <button type="button" role="radio" data-range="90d">3 mo</button>
             </div>
           </div>
           <div class="metric-grid" id="metric-grid">
@@ -639,6 +644,21 @@
       <footer class="modal-foot">
         <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
         <button type="submit" class="btn btn-danger" id="code-ok">Confirm</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Rename an interface -->
+  <dialog id="rename-dialog" class="modal modal-sm">
+    <form id="rename-form" method="dialog">
+      <h3>Rename <span id="rename-old" class="mono"></span></h3>
+      <p class="muted">Keys, UDP port, VPN network and clients stay the same. The interface is recreated under its new name: clients reconnect by themselves within a few seconds.</p>
+      <label>New name<input name="name" class="mono" maxlength="12" required pattern="[a-z][a-z0-9]{0,11}" autocomplete="off" placeholder="wgoffice"></label>
+      <label>Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <p id="rename-error" class="form-error" role="alert"></p>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Rename</button>
       </footer>
     </form>
   </dialog>
