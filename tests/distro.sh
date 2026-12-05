@@ -6,9 +6,15 @@ set -eux
 BIN="$1"
 chmod +x "$BIN"
 
-# Installs the dependencies with the native package manager, the binary and
-# the service file, exactly like on a real server.
-CURSUS_BINARY="$BIN" CURSUS_NO_START=1 CURSUS_HA=1 sh ./install.sh
+# Cursus installs its own dependencies (what an existing server does on
+# start-up after an update), on a bare container of each distribution.
+"$BIN" install-deps
+for c in wg ip keepalived; do command -v "$c"; done
+command -v iptables || command -v nft
+"$BIN" install-deps | grep -q "already installed"
+
+# Then the installer: binary and service file, exactly like on a real server.
+CURSUS_BINARY="$BIN" CURSUS_NO_START=1 sh ./install.sh
 command -v keepalived
 
 cursus --version

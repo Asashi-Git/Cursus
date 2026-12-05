@@ -45,6 +45,8 @@ enum Cmd {
     },
     /// Remove the WireGuard interface and Cursus firewall rules
     Down,
+    /// Install the missing system dependencies (WireGuard tools, iproute, firewall, keepalived)
+    InstallDeps,
     /// Check that this host can run Cursus
     Doctor,
     /// Manage clients from the command line
@@ -291,6 +293,15 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Interface(i) => interface(&cli.state, i),
         Cmd::Cluster(c) => cluster_cmd(&cli.state, c),
         Cmd::Doctor => doctor(&cli.state),
+        Cmd::InstallDeps => {
+            let installed = system::ensure_dependencies(&system::Sys::new(false))?;
+            if installed.is_empty() {
+                println!("all dependencies are already installed");
+            } else {
+                println!("installed: {}", installed.join(" "));
+            }
+            Ok(())
+        }
         Cmd::Peer(p) => peer(&cli.state, p),
         Cmd::Update { check } => self_update(check),
         Cmd::ResetAdmin {

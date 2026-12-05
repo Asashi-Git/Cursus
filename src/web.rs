@@ -2268,6 +2268,15 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
     let sys = Sys::new(opts.dry_run);
     let mut report = None;
     if opts.apply {
+        // Dependencies are installed by default, also on servers set up by
+        // older versions (WireGuard tools, iproute, firewall, keepalived).
+        match system::ensure_dependencies(&sys) {
+            Ok(installed) if !installed.is_empty() => {
+                tracing::info!(packages = ?installed, "dependencies installed")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("cannot install missing dependencies: {e:#}"),
+        }
         let r = system::apply(&sys, &st).context("cannot configure WireGuard")?;
         for w in &r.warnings {
             tracing::warn!("{w}");

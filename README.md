@@ -78,8 +78,8 @@ clients, sauf si vous activez le NAT.
 
 Deux serveurs Cursus partagent la même configuration et une IP virtuelle (VRRP, keepalived) :
 
-1. Installez chaque serveur avec keepalived : `curl -fsSL …/install.sh | sudo CURSUS_HA=1 sh`,
-   puis `sudo cursus init`.
+1. Installez chaque serveur (`curl -fsSL …/install.sh | sudo sh` : keepalived est inclus, et Cursus
+   installe lui-même ce qui manque sur un serveur existant), puis `sudo cursus init`.
 2. Page **Haute disponibilité** du premier serveur : « Activer en primaire » avec l'adresse du
    second (`https://IP`) et une IP libre du LAN comme IP virtuelle. Copiez le secret affiché.
 3. Sur le second : « Rejoindre en secondaire » avec ce secret. Il reçoit les interfaces (mêmes

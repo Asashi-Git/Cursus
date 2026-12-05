@@ -345,7 +345,7 @@
         <div class="card spaced">
           <h3>Mise en place</h3>
           <ol class="steps">
-            <li>Installez Cursus sur le second serveur avec keepalived : <code>curl -fsSL …/install.sh | sudo CURSUS_HA=1 sh</code>, puis <code>sudo cursus init</code>.</li>
+            <li>Installez Cursus sur le second serveur (<code>curl -fsSL …/install.sh | sudo sh</code>, keepalived est inclus), puis <code>sudo cursus init</code>.</li>
             <li>Sur le premier serveur : « Activer en primaire » avec l'adresse du second et une IP libre du LAN comme IP virtuelle. Copiez le secret affiché.</li>
             <li>Sur le second serveur : « Rejoindre en secondaire » avec l'adresse du premier et ce secret. La configuration arrive en quelques secondes.</li>
             <li>Sur pfSense : redirigez le port UDP WireGuard vers l'<strong>IP virtuelle</strong>, et en mode routé faites passer la route statique du réseau VPN par cette même IP.</li>

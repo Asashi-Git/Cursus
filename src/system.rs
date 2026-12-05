@@ -807,6 +807,161 @@ pub fn teardown(sys: &Sys, st: &State) -> Result<()> {
 
 const VRRP_NFT_TABLE: &str = "cursus_ha";
 
+// --- Dependencies -------------------------------------------------------------
+
+/// Package managers Cursus knows, by the binary that identifies them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PkgManager {
+    Apt,
+    Dnf,
+    Yum,
+    Pacman,
+    Zypper,
+    Apk,
+    Xbps,
+}
+
+impl PkgManager {
+    pub fn detect() -> Option<PkgManager> {
+        [
+            ("apt-get", PkgManager::Apt),
+            ("dnf", PkgManager::Dnf),
+            ("yum", PkgManager::Yum),
+            ("pacman", PkgManager::Pacman),
+            ("zypper", PkgManager::Zypper),
+            ("apk", PkgManager::Apk),
+            ("xbps-install", PkgManager::Xbps),
+        ]
+        .into_iter()
+        .find(|(bin, _)| has_cmd(bin))
+        .map(|(_, pm)| pm)
+    }
+
+    /// Package providing a command on this distribution family.
+    pub fn package_for(self, cmd: &str) -> &'static str {
+        match (cmd, self) {
+            ("wg", PkgManager::Apk) => "wireguard-tools-wg",
+            ("wg", _) => "wireguard-tools",
+            ("ip", PkgManager::Dnf | PkgManager::Yum) => "iproute",
+            ("ip", _) => "iproute2",
+            ("nft", _) => "nftables",
+            ("keepalived", _) => "keepalived",
+            _ => "",
+        }
+    }
+
+    /// Command line installing `pkgs`, non-interactively.
+    pub fn install_command(self, pkgs: &[&str]) -> Vec<String> {
+        let base: &[&str] = match self {
+            PkgManager::Apt => &[
+                "env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "apt-get",
+                "install",
+                "-y",
+                "-qq",
+                "--no-install-recommends",
+            ],
+            PkgManager::Dnf => &["dnf", "install", "-y", "-q"],
+            PkgManager::Yum => &["yum", "install", "-y", "-q"],
+            PkgManager::Pacman => &["pacman", "-S", "--needed", "--noconfirm"],
+            PkgManager::Zypper => &["zypper", "--non-interactive", "install", "--no-recommends"],
+            PkgManager::Apk => &["apk", "add", "--no-cache"],
+            PkgManager::Xbps => &["xbps-install", "-Sy"],
+        };
+        base.iter()
+            .map(|s| s.to_string())
+            .chain(pkgs.iter().map(|s| s.to_string()))
+            .collect()
+    }
+}
+
+/// Commands Cursus needs and that are missing, as (command, package).
+pub fn missing_dependencies(pm: PkgManager) -> Vec<(&'static str, &'static str)> {
+    let mut missing: Vec<(&str, &str)> = ["wg", "ip", "keepalived"]
+        .into_iter()
+        .filter(|c| !has_cmd(c))
+        .map(|c| (c, pm.package_for(c)))
+        .collect();
+    if !has_cmd("iptables") && !has_cmd("nft") {
+        missing.push(("nft", pm.package_for("nft")));
+    }
+    missing
+}
+
+/// Run a command outside the systemd sandbox of the service when there is
+/// one (ProtectSystem makes /usr and /etc read-only for the service itself).
+pub fn run_unconfined(sys: &Sys, argv: &[String], stdin: Option<&str>) -> Result<String> {
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let sandboxed = std::env::var_os("INVOCATION_ID").is_some() && has_cmd("systemd-run");
+    if sandboxed {
+        let mut wrapped = vec!["--quiet", "--wait", "--collect", "--pipe", "--"];
+        wrapped.extend(&args);
+        sys.run("systemd-run", &wrapped, stdin)
+    } else {
+        let (prog, rest) = args.split_first().context("empty command")?;
+        sys.run(prog, rest, stdin)
+    }
+}
+
+/// Install whatever is missing with the distribution's package manager.
+/// Returns the packages installed.
+pub fn ensure_dependencies(sys: &Sys) -> Result<Vec<String>> {
+    if !is_root() && !sys.dry_run {
+        bail!("root privileges are needed to install packages");
+    }
+    let pm = PkgManager::detect().context("no supported package manager found")?;
+    let missing = missing_dependencies(pm);
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pkgs: Vec<&str> = missing.iter().map(|(_, p)| *p).collect();
+    // Arch: a never-synced package database (fresh system) has to be fetched
+    // once; a synced one is left alone (no partial upgrade).
+    let pacman_db_empty = std::fs::read_dir("/var/lib/pacman/sync")
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(true);
+    if pm == PkgManager::Pacman && pacman_db_empty {
+        let sync: Vec<String> = ["pacman", "-Sy", "--noconfirm"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let _ = run_unconfined(sys, &sync, None);
+    }
+    if pm == PkgManager::Apt {
+        let update: Vec<String> = [
+            "env",
+            "DEBIAN_FRONTEND=noninteractive",
+            "apt-get",
+            "update",
+            "-qq",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let _ = run_unconfined(sys, &update, None);
+    }
+    run_unconfined(sys, &pm.install_command(&pkgs), None)
+        .with_context(|| format!("cannot install {}", pkgs.join(" ")))?;
+    let still: Vec<&str> = missing
+        .iter()
+        .filter(|(c, _)| !has_cmd(c))
+        .map(|(c, _)| *c)
+        .collect();
+    if !still.is_empty() && !sys.dry_run {
+        bail!("still missing after installation: {}", still.join(", "));
+    }
+    // Some distributions start keepalived on install; without a configuration
+    // it only fails. It is started once high availability is enabled.
+    if pkgs.contains(&"keepalived")
+        && !Path::new(crate::cluster::KEEPALIVED_CONF).exists()
+        && has_cmd("systemctl")
+    {
+        let _ = sys.run("systemctl", &["disable", "--now", "keepalived"], None);
+    }
+    Ok(pkgs.iter().map(|s| s.to_string()).collect())
+}
+
 fn service_action(sys: &Sys, action: &str, name: &str) -> Result<String> {
     if has_cmd("systemctl") && Path::new("/run/systemd/system").exists() {
         if action == "restart" {
@@ -842,7 +997,7 @@ pub fn apply_vrrp(
         // High availability off: undo what Cursus set up, nothing else.
         if existing.is_some() && ours {
             let _ = service_action(sys, "stop", "keepalived");
-            let _ = sys.run("rm", &["-f", conf_path], None);
+            let _ = run_unconfined(sys, &["rm".into(), "-f".into(), conf_path.into()], None);
             let _ = sys.run(
                 "iptables",
                 &["-w", "-D", "INPUT", "-p", "112", "-j", "ACCEPT"],
@@ -859,8 +1014,13 @@ pub fn apply_vrrp(
         return warnings;
     }
     if !has_cmd("keepalived") {
-        warnings.push("keepalived is not installed: run install.sh with CURSUS_HA=1".into());
-        return warnings;
+        // Install it on the fly (existing servers set up before it was a default).
+        if let Err(e) = ensure_dependencies(sys) {
+            warnings.push(format!(
+                "keepalived is missing and could not be installed: {e:#}"
+            ));
+            return warnings;
+        }
     }
     let net = detect_net(sys, settings);
     let iface = if c.vrrp_interface.is_empty() {
@@ -872,8 +1032,15 @@ pub fn apply_vrrp(
     let Some(conf) = crate::cluster::keepalived_conf(c, &iface, src, exe, state_path) else {
         return warnings;
     };
-    if let Err(e) = sys.write_file(conf_path, &conf, true) {
-        warnings.push(format!("cannot write {conf_path}: {e}"));
+    // Written outside the service sandbox: /etc is read-only for older
+    // service files that predate high availability.
+    let write = [
+        "sh".to_string(),
+        "-c".into(),
+        format!("umask 077 && mkdir -p /etc/keepalived && cat > {conf_path}"),
+    ];
+    if let Err(e) = run_unconfined(sys, &write, Some(&conf)) {
+        warnings.push(format!("cannot write {conf_path}: {e:#}"));
         return warnings;
     }
     // VRRP advertisements (IP protocol 112) must reach keepalived.
@@ -1226,6 +1393,29 @@ mod tests {
         let (dev, src) = parse_route_get(out);
         assert_eq!(dev.as_deref(), Some("ens18"));
         assert_eq!(src.as_deref(), Some("192.168.0.10"));
+    }
+
+    #[test]
+    fn package_names_per_distribution() {
+        assert_eq!(PkgManager::Apk.package_for("wg"), "wireguard-tools-wg");
+        assert_eq!(PkgManager::Apt.package_for("wg"), "wireguard-tools");
+        assert_eq!(PkgManager::Dnf.package_for("ip"), "iproute");
+        assert_eq!(PkgManager::Pacman.package_for("ip"), "iproute2");
+        assert_eq!(PkgManager::Zypper.package_for("keepalived"), "keepalived");
+        assert_eq!(
+            PkgManager::Apt.install_command(&["keepalived"]).join(" "),
+            "env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends keepalived"
+        );
+        assert_eq!(
+            PkgManager::Pacman
+                .install_command(&["keepalived", "wireguard-tools"])
+                .join(" "),
+            "pacman -S --needed --noconfirm keepalived wireguard-tools"
+        );
+        assert_eq!(
+            PkgManager::Apk.install_command(&["x"]).join(" "),
+            "apk add --no-cache x"
+        );
     }
 
     #[test]

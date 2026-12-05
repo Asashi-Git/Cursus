@@ -1229,7 +1229,7 @@ async function loadHa() {
   $("#ha-status").classList.toggle("hidden", !c.configured);
   $("#ha-setup").classList.toggle("hidden", c.configured);
   const alerts = [];
-  if (!c.keepalived) alerts.push("keepalived n'est pas installé sur ce serveur : l'IP virtuelle ne peut pas basculer (relancez install.sh avec CURSUS_HA=1).");
+  if (!c.keepalived) alerts.push("keepalived n'est pas encore installé : Cursus l'installe automatiquement au démarrage et à l'activation de la haute disponibilité.");
   if (!c.configured) {
     $("#ha-alerts").innerHTML = "";
 
