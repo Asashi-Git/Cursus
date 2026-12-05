@@ -377,6 +377,30 @@ ip -n client link del wgc2
 ip -n client rule del from 10.1.0.2 table 101
 [ "$(seen_by_lan)" = "10.0.0.2" ] || fail "wg0 broken after the import test"
 
+step "Stop and start an interface"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d '{"enabled":false,"code":"000000"}' "$API/api/interfaces/wg0/state")
+[ "$code" = 403 ] || fail "interface stopped without the right 2FA code ($code)"
+"${C[@]}" -f -o /dev/null -d "{\"enabled\":false,\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$API/api/interfaces/wg0/state" || fail "stop refused"
+if ip link show wg0 >/dev/null 2>&1; then fail "wg0 still on the host after stop"; fi
+if iptables -S 2>/dev/null | grep -q CURSUS-FWD-wg0; then fail "wg0 firewall rules left after stop"; fi
+"${C[@]}" "$API/api/interfaces" | grep -q '"enabled":false' || fail "API does not report wg0 as stopped"
+src="$(seen_by_lan)"
+[ -z "$src" ] || fail "client still gets through a stopped interface ($src)"
+# A restart of the service must keep it stopped.
+"$BIN" --state "$STATE" apply >/dev/null
+if ip link show wg0 >/dev/null 2>&1; then fail "apply brought a stopped interface back"; fi
+"${C[@]}" -f -o /dev/null -d '{"enabled":true}' "$API/api/interfaces/wg0/state" || fail "start refused"
+ip link show wg0 >/dev/null || fail "wg0 not back after start"
+# The client has to notice the server lost its session and do a new handshake.
+for _ in $(seq 10); do
+  src="$(seen_by_lan)"
+  [ "$src" = "10.0.0.2" ] && break
+  sleep 3
+done
+echo "LAN host saw after restart of wg0: ${src:-nothing}"
+[ "$src" = "10.0.0.2" ] || fail "client broken after start: expected 10.0.0.2, got '$src'"
+
 step "Disable then revoke: client loses access"
 "${C[@]}" -f -X PATCH -d '{"enabled":false}' "$API/api/peers/alice" >/dev/null
 if wg show wg0 peers | grep -qF "$PUB"; then fail "disabled peer still in wg0"; fi

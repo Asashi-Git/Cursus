@@ -377,6 +377,10 @@ pub struct Net {
     pub settings: Settings,
     #[serde(default)]
     pub peers: Vec<Peer>,
+    /// `false` = stopped: the interface and its firewall rules are removed
+    /// from the host, its settings and clients are kept.
+    #[serde(default = "yes")]
+    pub enabled: bool,
 }
 
 impl Net {
@@ -386,6 +390,7 @@ impl Net {
             server_public_key: public_key,
             settings,
             peers: Vec::new(),
+            enabled: true,
         }
     }
 

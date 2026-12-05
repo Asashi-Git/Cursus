@@ -81,7 +81,7 @@ type ApiResult<T> = std::result::Result<T, ApiError>;
 
 pub fn router(app: Shared) -> Router {
     Router::new()
-        .route("/", get(|| async { html(INDEX_HTML) }))
+        .route("/", get(|| async { html(index_html()) }))
         .route(
             "/app.css",
             get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
@@ -127,6 +127,7 @@ pub fn router(app: Shared) -> Router {
             axum::routing::delete(delete_interface),
         )
         .route("/api/interfaces/{iface}/export", post(export_interface))
+        .route("/api/interfaces/{iface}/state", post(set_interface_state))
         .route(
             "/api/interfaces/import",
             post(import_interface).layer(axum::extract::DefaultBodyLimit::max(32 << 20)),
@@ -145,6 +146,20 @@ pub fn router(app: Shared) -> Router {
         .route("/api/cluster/demote", post(cluster_demote))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
+}
+
+/// The page, with the version in the asset URLs so that browsers load the
+/// new scripts and styles right after an update instead of a cached copy.
+fn index_html() -> &'static str {
+    static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        let v = env!("CARGO_PKG_VERSION");
+        ["/app.css", "/app.js", "/i18n.js", "/theme.js"]
+            .iter()
+            .fold(INDEX_HTML.to_string(), |page, a| {
+                page.replace(&format!("\"{a}\""), &format!("\"{a}?v={v}\""))
+            })
+    })
 }
 
 fn html(body: &'static str) -> Response {
@@ -837,6 +852,7 @@ async fn status(
         ifaces.push(json!({
             "interface": s.interface,
             "up": up,
+            "enabled": n.enabled,
             "public_key": n.server_public_key,
             "endpoint": s.endpoint,
             "listen_port": s.listen_port,
@@ -1665,6 +1681,7 @@ async fn list_interfaces(
                 "endpoint": n.settings.endpoint,
                 "public_key": n.server_public_key,
                 "peers": n.peers.len(),
+                "enabled": n.enabled,
             })
         })
         .collect();
@@ -1738,6 +1755,41 @@ async fn delete_interface(
         tokio::task::block_in_place(|| system::teardown_net(&app.sys, &removed))?;
     }
     tracing::info!(by = %me, %iface, "interface deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct IfaceStateReq {
+    enabled: bool,
+    /// TOTP code, required to stop an interface (it cuts all its clients).
+    #[serde(default)]
+    code: String,
+}
+
+/// Stop or start an interface. A stopped interface is removed from the host
+/// (link and firewall rules); its settings and clients are kept.
+async fn set_interface_state(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(iface): UrlPath<String>,
+    Json(req): Json<IfaceStateReq>,
+) -> ApiResult<StatusCode> {
+    let me = guard(&app, &method, &headers).await?;
+    if app.state.lock().await.net(&iface).is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("unknown interface {iface:?}"),
+        ));
+    }
+    if !req.enabled {
+        confirm_code(&app, &me, &req.code).await?;
+    }
+    let mut st = app.state.lock().await;
+    let mut new = st.clone();
+    new.net_mut(&iface).ok_or_else(no_interface)?.enabled = req.enabled;
+    commit(&app, &mut st, new).await?;
+    tracing::info!(by = %me, %iface, enabled = req.enabled, "interface state changed");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1839,6 +1891,7 @@ pub fn import_net(st: &State, src: &state::Net, o: &ImportOptions) -> Result<sta
             ..Default::default()
         },
     );
+    net.enabled = src.enabled;
     if s.keepalive > 3600 {
         bail!("keepalive must be between 0 and 3600 seconds");
     }

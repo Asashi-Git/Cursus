@@ -458,3 +458,7 @@ details.advanced[open] summary { margin-bottom: 4px; }
 .remember .range-picker span:hover { color: var(--text); }
 .remember .range-picker input:checked + span { background: var(--hover); border-color: var(--border-2); color: var(--text); }
 .remember .range-picker input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+/* Interfaces table: keep each row on one line, shorten the key */
+#ifaces-body td { white-space: nowrap; }
+#ifaces-body .truncate { max-width: 180px; }

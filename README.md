@@ -21,7 +21,8 @@ Clients
 
 Server
 - Several WireGuard interfaces (wg0, wg1...), each with its own keys, UDP port, VPN network,
-  settings, firewall rules and clients.
+  settings, firewall rules and clients. An interface can be stopped from the web interface (its
+  clients are kept) and started again.
 - Routed mode by default: client traffic leaves the server with the client's VPN IP (`10.0.0.x`),
   so rules on your firewall (pfSense or other) can target each client. NAT is available as an option.
 - Optional IPv6 inside the tunnel: random ULA prefix, each client gets the IPv6 address matching its
@@ -124,7 +125,7 @@ other over HTTPS, exchange VRRP (IP protocol 112) and keep their clocks in sync 
 | `cursus install-deps` | Install the missing packages (WireGuard tools, firewall, keepalived) |
 | `cursus peer list/add/show/remove` | Manage clients without the web interface |
 | `cursus user list/add/remove` | Manage web interface accounts |
-| `cursus interface list/add/remove` | Manage WireGuard interfaces (wg0, wg1...) |
+| `cursus interface list/add/remove/stop/start` | Manage WireGuard interfaces (wg0, wg1...) |
 | `cursus cluster status/check` | High availability status; `check` is the keepalived health check |
 | `cursus update` | Install the latest release |
 | `cursus reset-admin [--username X]` | New password and TOTP secret (lost phone) |

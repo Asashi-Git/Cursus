@@ -339,9 +339,12 @@ function renderDashboard() {
   const ifs = s.interfaces || [s];
   if (ifs.length > 1) {
     const up = ifs.filter((i) => i.up).length;
-    $("#st-iface").innerHTML = `${ifs.length} interfaces <span class="badge ${up === ifs.length ? "up" : "down"}">${esc(t("{n} up", { n: up }))}</span>`;
+    // Green when every interface that should run is up; stopped ones do not count.
+    const wanted = ifs.filter((i) => i.enabled !== false).length;
+    $("#st-iface").innerHTML = `${ifs.length} interfaces <span class="badge ${up >= wanted && up > 0 ? "up" : "down"}">${esc(t("{n} up", { n: up }))}</span>`;
   } else {
-    $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "up" : "down"}">${esc(t(s.up ? "up" : "down"))}</span>`;
+    const label = s.enabled === false ? "stopped" : s.up ? "up" : "down";
+    $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "up" : "down"}">${esc(t(label))}</span>`;
   }
   $("#st-mode").textContent = s.nat ? "NAT" : t("Routed");
   $("#st-endpoint").textContent = `${s.endpoint}:${s.listen_port}`;
@@ -1154,17 +1157,21 @@ async function renderIfaces() {
       const st = status.get(i.interface);
       const dot = st ? (st.up ? "on" : "off") : "";
       const online = st ? `${esc(t("{n} online", { n: st.peers_online }))} / ` : "";
+      const stopped = i.enabled === false;
+      const power = stopped
+        ? `<button class="btn btn-ghost btn-sm" data-action="start-interface" data-name="${n}">${esc(t("Start"))}</button>`
+        : `<button class="btn btn-ghost btn-sm" data-action="stop-interface" data-name="${n}">${esc(t("Stop"))}</button>`;
       const exp = `<button class="btn btn-ghost btn-sm" data-action="export-interface" data-name="${n}">${esc(t("Export"))}</button>`;
       const del = ui.ifaces.length > 1
         ? `<button class="btn btn-danger btn-sm" data-action="delete-interface" data-name="${n}">${esc(t("Delete"))}</button>`
         : "";
       return `<tr>
-        <td><div class="client-name"><span class="dot ${dot}"></span><span class="mono">${n}</span>${i.ipv6 ? `<span class="badge">IPv6</span>` : ""}</div></td>
+        <td><div class="client-name"><span class="dot ${stopped ? "off" : dot}"></span><span class="mono">${n}</span>${stopped ? `<span class="badge down">${esc(t("stopped"))}</span>` : ""}${i.ipv6 ? `<span class="badge">IPv6</span>` : ""}</div></td>
         <td class="mono">${i.listen_port}</td>
         <td class="mono">${esc(i.vpn_cidr)}</td>
         <td>${online}${i.peers}</td>
         <td><code class="mono truncate">${esc(i.public_key)}</code></td>
-        <td class="right">${exp} ${del}</td></tr>`;
+        <td class="right">${power} ${exp} ${del}</td></tr>`;
     })
     .join("");
 }
@@ -1204,6 +1211,27 @@ $("#iface-form").addEventListener("submit", async (e) => {
     setBusy(f, false);
   }
 });
+
+async function setIfaceState(name, enabled, code) {
+  await api("POST", `/api/interfaces/${encodeURIComponent(name)}/state`, { enabled, code: code || "" });
+  toast(t(enabled ? "Interface {name} started" : "Interface {name} stopped", { name }));
+  await refresh();
+  renderIfaces();
+}
+
+function stopIface(name) {
+  const iface = ui.ifaces.find((i) => i.interface === name);
+  withCode(
+    t("Stop interface {name}?", { name }),
+    t("Its {n} client(s) lose the VPN right away. The interface and its firewall rules are removed from the server; its settings and clients are kept and it can be started again.", { n: iface?.peers ?? 0 }),
+    t("Stop"),
+    (code) => setIfaceState(name, false, code),
+  );
+}
+
+function startIface(name) {
+  setIfaceState(name, true).catch((err) => toast(err.message, true));
+}
 
 function deleteIface(name) {
   withCode(
@@ -1513,6 +1541,8 @@ document.addEventListener("click", (e) => {
     case "toggle-theme": toggleTheme(); break;
     case "toggle-lang": toggleLang(); break;
     case "export-interface": openExportDialog(name); break;
+    case "stop-interface": stopIface(name); break;
+    case "start-interface": startIface(name); break;
     case "import-interface": openImportDialog(); break;
     case "login-back": loginChallenge = null; showLoginStep("password"); break;
     case "forget-device":

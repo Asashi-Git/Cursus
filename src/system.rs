@@ -560,6 +560,11 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
     // 2. Each interface.
     let mut backend = resolve_backend(&first.firewall);
     for n in &st.nets {
+        if !n.enabled {
+            // Stopped by the user: make sure nothing of it is left on the host.
+            teardown_net(sys, n)?;
+            continue;
+        }
         let r = apply_net(sys, n).with_context(|| format!("interface {}", n.name()))?;
         backend = r.backend;
         warnings.extend(r.warnings.into_iter().map(|w| format!("{}: {w}", n.name())));
@@ -1436,5 +1441,26 @@ mod tests {
         assert!(log.contains("wg syncconf wg0 /run/cursus/wg0.conf"));
         assert!(log.contains("ip -4 address add 10.0.0.1/24 dev wg0"));
         assert!(log.contains("write /proc/sys/net/ipv4/ip_forward"));
+    }
+
+    #[test]
+    fn stopped_interface_is_removed_not_configured() {
+        let kp = wg::generate_keypair();
+        let mut st = State::new(kp.private, kp.public, Settings::default());
+        st.nets[0].enabled = false;
+        let sys = Sys::new(true);
+        apply(&sys, &st).unwrap();
+        let log = sys.log.lock().unwrap().join("\n");
+        assert!(log.contains("ip link del dev wg0"), "{log}");
+        assert!(!log.contains("syncconf wg0"), "{log}");
+        assert!(!log.contains("address add 10.0.0.1/24 dev wg0"), "{log}");
+        // Old state files have no flag: the interface runs.
+        let old: Net = serde_json::from_str(
+            &serde_json::to_string(&st.nets[0])
+                .unwrap()
+                .replace(",\"enabled\":false", ""),
+        )
+        .unwrap();
+        assert!(old.enabled);
     }
 }

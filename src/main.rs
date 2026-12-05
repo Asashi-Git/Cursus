@@ -146,6 +146,10 @@ enum IfaceCmd {
     },
     /// Remove an interface without clients
     Remove { name: String },
+    /// Stop an interface: it leaves the host, its settings and clients are kept
+    Stop { name: String },
+    /// Start a stopped interface again
+    Start { name: String },
 }
 
 #[derive(Subcommand)]
@@ -269,6 +273,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             for n in &st.nets {
                 let s = &n.settings;
+                if !n.enabled {
+                    println!("stopped: interface {} (removed from the host)", s.interface);
+                    continue;
+                }
                 println!(
                     "applied: interface {} ({}, udp {}), firewall {:?}, {} mode",
                     s.interface,
@@ -647,16 +655,17 @@ fn interface(path: &Path, cmd: IfaceCmd) -> Result<()> {
     match cmd {
         IfaceCmd::List => {
             println!(
-                "{:<12} {:<8} {:<18} {:<8}",
+                "{:<12} {:<8} {:<18} {:<8} STATE",
                 "INTERFACE", "PORT", "NETWORK", "CLIENTS"
             );
             for n in &st.nets {
                 println!(
-                    "{:<12} {:<8} {:<18} {:<8}",
+                    "{:<12} {:<8} {:<18} {:<8} {}",
                     n.name(),
                     n.settings.listen_port,
                     n.settings.vpn_cidr.to_string(),
-                    n.peers.len()
+                    n.peers.len(),
+                    if n.enabled { "enabled" } else { "stopped" }
                 );
             }
         }
@@ -691,6 +700,19 @@ fn interface(path: &Path, cmd: IfaceCmd) -> Result<()> {
             st.nets.retain(|n| n.name() != name);
             st.save(path)?;
             println!("interface {name} removed");
+        }
+        IfaceCmd::Stop { name } => {
+            let net = st.net_mut(&name).context("unknown interface")?;
+            net.enabled = false;
+            let net = net.clone();
+            st.save(path)?;
+            system::teardown_net(&system::Sys::new(false), &net)?;
+            println!("interface {name} stopped");
+        }
+        IfaceCmd::Start { name } => {
+            st.net_mut(&name).context("unknown interface")?.enabled = true;
+            st.save(path)?;
+            println!("interface {name} enabled; run `cursus apply` (or restart the service) to bring it up");
         }
     }
     Ok(())
@@ -728,7 +750,7 @@ fn cluster_cmd(path: &Path, cmd: ClusterCmd) -> Result<()> {
         ClusterCmd::Check => {
             // Used by keepalived: give up the virtual IP when an interface is gone.
             let sys = system::Sys::new(false);
-            for n in &st.nets {
+            for n in st.nets.iter().filter(|n| n.enabled) {
                 if !system::interface_up(&sys, n.name()) {
                     bail!("interface {} is down", n.name());
                 }
