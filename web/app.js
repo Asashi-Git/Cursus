@@ -89,6 +89,8 @@ async function showApp(username) {
   $("#login").classList.add("hidden");
   $("#app").classList.remove("hidden");
   $("#whoami").textContent = username;
+  $("#whoami-2").textContent = username;
+  $("#user-initials").textContent = username.replace(/[^A-Za-z0-9]/g, "").slice(0, 2) || "?";
   await loadSettings();
   route();
   clearInterval(ui.timer);
@@ -136,7 +138,7 @@ function route() {
   VIEWS.forEach((v) => $(`#view-${v}`).classList.toggle("hidden", v !== view));
   $$(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
   const link = $(`.sidebar nav a[data-view="${view}"]`);
-  $("#page-title").textContent = link ? link.textContent.trim() : "Cursus";
+  $("#page-title").textContent = link ? link.textContent.trim() : view === "account" ? "Mon compte" : "Cursus";
   if (view === "settings") fillSettings();
   if (view === "users") loadUsers();
   if (view === "interfaces") renderIfaces();
@@ -1161,6 +1163,55 @@ function deleteIface(name) {
   );
 }
 
+// --- Theme and account menu ----------------------------------------------------
+
+function currentTheme() {
+  return document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+}
+
+function renderThemeToggle() {
+  const next = currentTheme() === "light" ? "sombre" : "clair";
+  $$("[data-action=toggle-theme]").forEach((btn) => {
+    btn.setAttribute("aria-label", `Passer en mode ${next}`);
+    btn.title = `Passer en mode ${next}`;
+  });
+}
+
+function toggleTheme() {
+  const theme = currentTheme() === "light" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", theme);
+  try { localStorage.setItem("cursus-theme", theme); } catch { /* storage blocked */ }
+  renderThemeToggle();
+}
+renderThemeToggle();
+
+function openUserMenu() {
+  $("#user-panel").classList.remove("hidden");
+  $("#user-btn").setAttribute("aria-expanded", "true");
+  $("#user-panel [role=menuitem]")?.focus();
+}
+
+function closeUserMenu() {
+  $("#user-panel").classList.add("hidden");
+  $("#user-btn").setAttribute("aria-expanded", "false");
+}
+
+$("#user-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  if ($("#user-panel").classList.contains("hidden")) openUserMenu();
+  else closeUserMenu();
+});
+// Close on a click elsewhere or on Escape.
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".user-menu")) closeUserMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#user-panel").classList.contains("hidden")) {
+    closeUserMenu();
+    $("#user-btn").focus();
+  }
+});
+
 // --- Global actions (event delegation, CSP-friendly) ------------------------------
 
 document.addEventListener("click", (e) => {
@@ -1168,7 +1219,9 @@ document.addEventListener("click", (e) => {
   if (!el) return;
   const { action, name } = el.dataset;
   switch (action) {
-    case "logout": logout(); break;
+    case "logout": closeUserMenu(); logout(); break;
+    case "toggle-theme": toggleTheme(); break;
+    case "close-user-menu": closeUserMenu(); break;
     case "new-client": openClientDialog(null); break;
     case "new-user": openUserDialog(); break;
     case "new-interface": openIfaceDialog(); break;

@@ -27,6 +27,7 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
 const LOGO_SVG: &str = include_str!("../web/logo.svg");
+const THEME_JS: &str = include_str!("../web/theme.js");
 const COOKIE: &str = "cursus_session";
 const ONLINE_WINDOW: u64 = 180;
 
@@ -83,6 +84,10 @@ pub fn router(app: Shared) -> Router {
         .route(
             "/app.js",
             get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
+        )
+        .route(
+            "/theme.js",
+            get(|| async { asset("text/javascript; charset=utf-8", THEME_JS) }),
         )
         .route(
             "/logo.svg",
