@@ -37,9 +37,15 @@ cursus --state "$ST" doctor
 
 # Several web users
 echo "second-user-pass-1" | cursus --state "$ST" user add bob --password-stdin
-cursus --state "$ST" user list | grep -qx bob
+cursus --state "$ST" user list | grep -qx "bob	admin"
+echo "operator-user-pass-1" | cursus --state "$ST" user add carol --password-stdin --operator wg0
+cursus --state "$ST" user list | grep -qx "carol	operator	wg0"
+if echo "operator-user-pass-1" | cursus --state "$ST" user add dave --password-stdin --operator wg9; then
+  echo "an operator of an unknown interface must be refused"; exit 1
+fi
 cursus --state "$ST" user remove bob
-if cursus --state "$ST" user remove admin; then echo "removing the last user must fail"; exit 1; fi
+cursus --state "$ST" user remove carol
+if cursus --state "$ST" user remove admin; then echo "removing the last administrator must fail"; exit 1; fi
 
 # Public IP detection (ifconfig.me, with fallbacks) used as the default endpoint.
 echo "distro-test-pass-1" | cursus --state /tmp/cursus-auto/state.json init --endpoint auto --ipv6 --password-stdin
