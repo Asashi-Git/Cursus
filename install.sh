@@ -153,7 +153,7 @@ elif [ -f /var/lib/cursus/state.json ]; then
     systemd) systemctl daemon-reload && systemctl enable --now cursus && systemctl restart cursus ;;
     openrc) rc-update add cursus default && rc-service cursus restart ;;
   esac
-  log "web interface: https://<this-server>:8443"
+  log "web interface: http://<this-server> (redirects to https://<this-server>)"
 else
   case "$service" in
     systemd) systemctl daemon-reload; log "then: sudo systemctl enable --now cursus" ;;

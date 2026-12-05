@@ -60,13 +60,19 @@ SECRET="$(grep '^TOTP_SECRET=' "$WORK/init.log" | cut -d= -f2)"
 stat -c '%a' "$STATE" | grep -qx 600 || fail "state file is not mode 600"
 
 step "cursus serve"
-"$BIN" --state "$STATE" serve --listen 127.0.0.1:8443 >"$WORK/serve.log" 2>&1 &
+"$BIN" --state "$STATE" serve --listen 127.0.0.1:8443 --redirect-http 127.0.0.1:8080 >"$WORK/serve.log" 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 50); do curl -skf "$API/api/health" >/dev/null && break; sleep 0.2; done
 curl -skf "$API/api/health" | grep -q '"ok":true' || fail "server did not start"
 ip link show wg0 >/dev/null || fail "wg0 not created"
 [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "ip_forward not enabled"
 iptables -S FORWARD | grep -q -- '-j CURSUS-FORWARD' || fail "FORWARD jump missing"
+
+step "HTTP port redirects to HTTPS"
+loc="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' 'http://127.0.0.1:8080/clients?x=1')"
+[ "$loc" = "308 https://127.0.0.1:8443/clients?x=1" ] || fail "bad redirect: $loc"
+health="$(curl -skLf http://127.0.0.1:8080/api/health)"
+grep -q '"ok":true' <<<"$health" || fail "redirect not followable"
 
 C=(curl -sk -b "$WORK/jar" -c "$WORK/jar" -H 'X-Cursus: 1' -H 'Content-Type: application/json')
 
@@ -179,7 +185,7 @@ REL_PID=$!
 step "Restart on a copy of the binary, pointed at the fake release server"
 kill "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || true
 CURSUS_UPDATE_URL="http://127.0.0.1:8900/latest.json" \
-  "$WORK/bin/cursus" --state "$STATE" serve --listen 127.0.0.1:8443 >>"$WORK/serve.log" 2>&1 &
+  "$WORK/bin/cursus" --state "$STATE" serve --listen 127.0.0.1:8443 --redirect-http 127.0.0.1:8080 >>"$WORK/serve.log" 2>&1 &
 SRV_PID=$!
 wait_health || fail "server did not restart"
 rm -f "$WORK/jar"

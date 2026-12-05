@@ -29,8 +29,10 @@ sudo cursus init          # point d'accès public, compte admin, QR code TOTP à
 sudo systemctl enable --now cursus     # Alpine : rc-update add cursus && rc-service cursus start
 ```
 
-Puis ouvrez `https://<serveur>:8443` (certificat auto-signé généré au premier démarrage ;
-fournissez le vôtre avec `--tls-cert`/`--tls-key`).
+Puis ouvrez `http://<serveur>` : le port 80 redirige vers l'interface en HTTPS (port 443).
+Le certificat est auto-signé, généré au premier démarrage (fournissez le vôtre avec
+`--tls-cert`/`--tls-key`). L'ancien port 8443 reste ouvert pour les favoris existants ;
+changez les ports avec `--listen` et `--redirect-http` (ou `CURSUS_LISTEN`, `CURSUS_REDIRECT_HTTP`).
 
 Ouvrez le port UDP WireGuard (51820 par défaut) sur votre pare-feu et redirigez-le vers le serveur.
 

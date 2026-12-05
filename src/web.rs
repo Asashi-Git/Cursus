@@ -876,7 +876,10 @@ async fn run_update(
 // --- Server ---------------------------------------------------------------------------------
 
 pub struct ServeOptions {
-    pub listen: SocketAddr,
+    /// Addresses for the web interface; the first one is the main one.
+    pub listen: Vec<SocketAddr>,
+    /// Plain HTTP address that only redirects to HTTPS (TLS mode only).
+    pub redirect: Option<SocketAddr>,
     pub tls: Option<(PathBuf, PathBuf)>,
     pub apply: bool,
     pub dry_run: bool,
@@ -915,27 +918,113 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
     if update::checks_enabled() {
         tokio::spawn(update_checker(app.clone()));
     }
-    let router = router(app).into_make_service_with_connect_info::<SocketAddr>();
-    match opts.tls {
+    let router = router(app);
+    let mut servers = tokio::task::JoinSet::new();
+    let tls_cfg = match &opts.tls {
         Some((cert, key)) => {
             #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
-            let cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
-                .await
-                .with_context(|| format!("cannot load TLS files {}", cert.display()))?;
-            tracing::info!("web interface on https://{}", opts.listen);
-            axum_server::bind_rustls(opts.listen, cfg)
-                .serve(router)
-                .await?;
+            Some(
+                axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+                    .await
+                    .with_context(|| format!("cannot load TLS files {}", cert.display()))?,
+            )
         }
         None => {
             tracing::warn!("TLS disabled: only use behind a TLS reverse proxy");
-            tracing::info!("web interface on http://{}", opts.listen);
-            let listener = tokio::net::TcpListener::bind(opts.listen).await?;
-            axum::serve(listener, router).await?;
+            None
+        }
+    };
+    for addr in &opts.listen {
+        let listener = match std::net::TcpListener::bind(addr) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!("cannot listen on {addr}: {e}");
+                continue;
+            }
+        };
+        listener.set_nonblocking(true)?;
+        let svc = router
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        match &tls_cfg {
+            Some(cfg) => {
+                tracing::info!("web interface on https://{addr}");
+                let server = axum_server::from_tcp_rustls(listener, cfg.clone());
+                servers.spawn(async move { server.serve(svc).await });
+            }
+            None => {
+                tracing::info!("web interface on http://{addr}");
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                servers.spawn(async move { axum::serve(listener, svc).await });
+            }
         }
     }
-    Ok(())
+    if servers.is_empty() {
+        bail!("could not listen on any of {:?}", opts.listen);
+    }
+    if let (Some(addr), Some(_)) = (opts.redirect, &tls_cfg) {
+        let https_port = opts.listen.first().map(|a| a.port()).unwrap_or(443);
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                tracing::info!("http://{addr} redirects to HTTPS port {https_port}");
+                let svc = redirect_router(https_port).into_make_service();
+                servers.spawn(async move { axum::serve(listener, svc).await });
+            }
+            Err(e) => tracing::warn!("cannot listen on {addr} for the HTTPS redirect: {e}"),
+        }
+    }
+    while let Some(res) = servers.join_next().await {
+        match res {
+            Ok(Err(e)) => tracing::error!("listener stopped: {e}"),
+            Err(e) => tracing::error!("listener task failed: {e}"),
+            Ok(Ok(())) => {}
+        }
+    }
+    bail!("all web listeners stopped")
+}
+
+/// Plain HTTP server that sends every request to the HTTPS interface.
+fn redirect_router(https_port: u16) -> Router {
+    Router::new().fallback(move |headers: HeaderMap, uri: axum::http::Uri| async move {
+        let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+        let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        match https_location(host, path, https_port) {
+            Some(loc) => (
+                StatusCode::PERMANENT_REDIRECT,
+                [(header::LOCATION, loc)],
+                "Redirecting to HTTPS",
+            )
+                .into_response(),
+            None => (StatusCode::BAD_REQUEST, "Use https://").into_response(),
+        }
+    })
+}
+
+/// Build the HTTPS URL for a request; `None` if the Host header is unusable.
+pub fn https_location(host: Option<&str>, path: &str, https_port: u16) -> Option<String> {
+    let host = host?.trim();
+    let name = if host.starts_with('[') {
+        &host[..=host.find(']')?]
+    } else {
+        match host.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => host,
+        }
+    };
+    let valid = !name.is_empty()
+        && name.len() <= 255
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c));
+    if !valid || !path.starts_with('/') || path.starts_with("//") {
+        return None;
+    }
+    Some(if https_port == 443 {
+        format!("https://{name}{path}")
+    } else {
+        format!("https://{name}:{https_port}{path}")
+    })
 }
 
 /// Create a self-signed certificate if none exists yet.
@@ -972,6 +1061,31 @@ mod tests {
         let s: Vec<String> = nets.iter().map(|n| n.to_string()).collect();
         assert_eq!(s, ["192.168.1.0/24", "10.1.0.0/16", "8.8.8.8/32"]);
         assert!(parse_networks(&["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn http_redirect_targets() {
+        let loc = |h: Option<&str>, p: &str, port| https_location(h, p, port);
+        assert_eq!(
+            loc(Some("192.168.0.10"), "/", 443).unwrap(),
+            "https://192.168.0.10/"
+        );
+        assert_eq!(
+            loc(Some("vpn.lan:80"), "/a?b=1", 443).unwrap(),
+            "https://vpn.lan/a?b=1"
+        );
+        assert_eq!(
+            loc(Some("vpn.lan:8080"), "/x", 8443).unwrap(),
+            "https://vpn.lan:8443/x"
+        );
+        assert_eq!(
+            loc(Some("[fd00::1]:80"), "/", 443).unwrap(),
+            "https://[fd00::1]/"
+        );
+        assert!(loc(None, "/", 443).is_none());
+        assert!(loc(Some("evil.com/@x"), "/", 443).is_none());
+        assert!(loc(Some("a b"), "/", 443).is_none());
+        assert!(loc(Some("ok.lan"), "//evil.com", 443).is_none());
     }
 
     #[test]

@@ -83,8 +83,21 @@ struct InitArgs {
 
 #[derive(Args)]
 struct ServeArgs {
-    #[arg(long, env = "CURSUS_LISTEN", default_value = "0.0.0.0:8443")]
-    listen: SocketAddr,
+    /// Web interface addresses (comma-separated). The first is the main one;
+    /// 8443 stays open by default for bookmarks made with Cursus <= 0.2.
+    #[arg(
+        long,
+        env = "CURSUS_LISTEN",
+        value_delimiter = ',',
+        default_value = "0.0.0.0:443,0.0.0.0:8443"
+    )]
+    listen: Vec<SocketAddr>,
+    /// Plain HTTP address that redirects to the HTTPS interface
+    #[arg(long, env = "CURSUS_REDIRECT_HTTP", default_value = "0.0.0.0:80")]
+    redirect_http: SocketAddr,
+    /// Do not open the HTTP to HTTPS redirect
+    #[arg(long)]
+    no_redirect: bool,
     #[arg(long, env = "CURSUS_TLS_CERT")]
     tls_cert: Option<PathBuf>,
     #[arg(long, env = "CURSUS_TLS_KEY")]
@@ -312,6 +325,7 @@ fn serve(path: PathBuf, a: ServeArgs) -> Result<()> {
         path,
         web::ServeOptions {
             listen: a.listen,
+            redirect: (!a.no_redirect && !a.insecure_http).then_some(a.redirect_http),
             tls,
             apply: !a.no_apply,
             dry_run: false,
