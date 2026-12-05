@@ -23,7 +23,7 @@ PASS="e2e-password-1234"
 SRV_PID=""; HTTP_PID=""
 
 step() { printf '\n\033[1;35m==> %s\033[0m\n' "$*"; }
-fail() { printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
+fail() { E2E_FAILED=1; printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
 
 cleanup() {
   set +e
