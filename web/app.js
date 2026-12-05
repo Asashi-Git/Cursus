@@ -135,6 +135,8 @@ function route() {
   const view = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "dashboard";
   VIEWS.forEach((v) => $(`#view-${v}`).classList.toggle("hidden", v !== view));
   $$(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
+  const link = $(`.sidebar nav a[data-view="${view}"]`);
+  $("#page-title").textContent = link ? link.textContent.trim() : "Cursus";
   if (view === "settings") fillSettings();
   if (view === "users") loadUsers();
   if (view === "interfaces") renderIfaces();
@@ -714,7 +716,7 @@ function renderUpdate() {
   const v = (x) => (x ? `v${x}` : "?");
   $("#app-version").textContent = v(u.current);
   $("#update-pill").classList.toggle("hidden", !u.available);
-  $("#update-pill").textContent = `↑ ${v(u.latest)} disponible`;
+  $("#update-pill").textContent = `${v(u.latest)} disponible`;
   const dismissed = u.available && sessionStorage.getItem(dismissKey(u.latest));
   $("#update-banner").classList.toggle("hidden", !u.available || !!dismissed);
   $("#banner-version").textContent = v(u.latest);

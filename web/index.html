@@ -14,7 +14,7 @@
   <main id="login" class="login hidden">
     <form id="login-form" class="login-card" autocomplete="on">
       <div class="brand brand-lg">
-        <img src="/logo.svg" alt="" width="44" height="44">
+        <img src="/logo.svg" alt="" width="40" height="40">
         <div>
           <h1>Cursus</h1>
           <p class="muted">Relais réservés aux porteurs de laissez-passer</p>
@@ -39,25 +39,40 @@
   <div id="app" class="shell hidden">
     <aside class="sidebar">
       <div class="brand">
-        <img src="/logo.svg" alt="" width="34" height="34">
+        <img src="/logo.svg" alt="" width="28" height="28">
         <span>Cursus</span>
       </div>
       <nav>
-        <a href="#dashboard" data-view="dashboard"><span class="ico">◈</span>Tableau de bord</a>
-        <a href="#clients" data-view="clients"><span class="ico">◎</span>Clients</a>
-        <a href="#interfaces" data-view="interfaces"><span class="ico">⇄</span>Interfaces</a>
-        <a href="#settings" data-view="settings"><span class="ico">⚙</span>Paramètres</a>
-        <a href="#users" data-view="users"><span class="ico">◉</span>Utilisateurs</a>
-        <a href="#account" data-view="account"><span class="ico">◐</span>Compte</a>
+        <a href="#dashboard" data-view="dashboard">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>Tableau de bord</a>
+        <a href="#clients" data-view="clients">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="11" rx="2"/><path d="M2.5 19.5h19"/></svg>Clients</a>
+        <a href="#interfaces" data-view="interfaces">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6h7M7.2 8.2l3.6 7.6M16.8 8.2l-3.6 7.6"/></svg>Interfaces</a>
+        <a href="#settings" data-view="settings">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Paramètres</a>
+        <a href="#users" data-view="users">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18.5 14.9c1.5.8 2.5 2.4 3 5.1"/></svg>Utilisateurs</a>
+        <a href="#account" data-view="account">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>Compte</a>
       </nav>
       <div class="sidebar-foot">
-        <button id="update-pill" class="update-pill hidden" data-action="open-update" type="button">↑ Mise à jour disponible</button>
-        <span id="app-version" class="muted mono version"></span>
-        <span id="whoami" class="muted"></span>
-        <button class="btn btn-ghost btn-sm" data-action="logout">Déconnexion</button>
+        <div class="user-row">
+          <span id="whoami" class="muted"></span>
+          <button class="btn btn-ghost btn-sm" data-action="logout" type="button" title="Déconnexion" aria-label="Déconnexion">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M9 16l-4-4 4-4M5 12h11"/></svg></button>
+        </div>
       </div>
     </aside>
 
+    <div class="main">
+    <header class="topbar">
+      <h1 id="page-title">Tableau de bord</h1>
+      <div class="topbar-right">
+        <button id="update-pill" class="update-pill hidden" data-action="open-update" type="button">Mise à jour disponible</button>
+        <span id="app-version" class="muted mono version"></span>
+      </div>
+    </header>
     <main class="content">
       <div id="update-banner" class="update-banner hidden" role="status">
         <div><strong>Nouvelle version disponible : <span id="banner-version"></span></strong>
@@ -287,6 +302,7 @@
         </form>
       </section>
     </main>
+    </div>
   </div>
 
   <!-- Client editor -->
