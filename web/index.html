@@ -89,6 +89,7 @@
             <dl class="kv">
               <dt>Réseau VPN</dt><dd id="st-cidr" class="mono">–</dd>
               <dt>IP du serveur</dt><dd id="st-server-ip" class="mono">–</dd>
+              <dt>IPv6 du tunnel</dt><dd id="st-ipv6" class="mono">–</dd>
               <dt>Interface de sortie</dt><dd id="st-wan" class="mono">–</dd>
               <dt>IP LAN</dt><dd id="st-lan" class="mono">–</dd>
               <dt>Pare-feu</dt><dd id="st-fw">–</dd>
@@ -167,6 +168,17 @@
             <div>
               <strong>Autoriser le LAN à joindre les clients</strong>
               <p class="muted">Les machines du réseau local peuvent ouvrir des connexions vers les clients VPN (mode routé). Désactivé : seules les réponses passent, plus le trafic vers les réseaux de site.</p>
+            </div>
+          </div>
+          <div class="span-2 toggle-row">
+            <label class="switch"><input type="checkbox" name="ipv6"><span></span></label>
+            <div class="grow">
+              <strong>IPv6 dans le tunnel</strong>
+              <p class="muted">Chaque client reçoit aussi une adresse IPv6 (même numéro que son IPv4). Désactivé : en tunnel complet l'IPv6 du client est bloqué pour éviter les fuites.</p>
+              <div class="form-grid inner ipv6-only">
+                <label>Réseau IPv6 du tunnel<input name="vpn_cidr6" class="mono"></label>
+                <label class="check"><input type="checkbox" name="nat6"> NAT66 vers Internet <span class="muted">(nécessaire avec un préfixe ULA fd…)</span></label>
+              </div>
             </div>
           </div>
           <details class="span-2">

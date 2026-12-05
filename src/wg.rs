@@ -63,6 +63,9 @@ pub fn render_server_conf(st: &State) -> String {
             let _ = writeln!(out, "PresharedKey = {psk}");
         }
         let mut allowed = vec![format!("{}/32", p.ip)];
+        if st.settings.ipv6 {
+            allowed.push(format!("{}/128", st.settings.ip6_for(p.ip)));
+        }
         allowed.extend(p.routed_networks.iter().map(|n| n.trunc().to_string()));
         let _ = writeln!(out, "AllowedIPs = {}", allowed.join(", "));
     }
@@ -89,7 +92,11 @@ pub fn render_client_conf(st: &State, p: &Peer) -> String {
         );
         let _ = writeln!(out, "PrivateKey = {PRIVATE_KEY_PLACEHOLDER}");
     }
-    let _ = writeln!(out, "Address = {}/32", p.ip);
+    if s.ipv6 {
+        let _ = writeln!(out, "Address = {}/32, {}/128", p.ip, s.ip6_for(p.ip));
+    } else {
+        let _ = writeln!(out, "Address = {}/32", p.ip);
+    }
     if !p.dns.trim().is_empty() {
         let _ = writeln!(out, "DNS = {}", p.dns.trim());
     }
@@ -102,7 +109,7 @@ pub fn render_client_conf(st: &State, p: &Peer) -> String {
     if let Some(psk) = &p.preshared_key {
         let _ = writeln!(out, "PresharedKey = {psk}");
     }
-    let _ = writeln!(out, "AllowedIPs = {}", p.client_allowed_ips(&s.vpn_cidr));
+    let _ = writeln!(out, "AllowedIPs = {}", p.client_allowed_ips(s));
     let host = p
         .endpoint
         .as_deref()
@@ -186,6 +193,18 @@ mod tests {
             ..Default::default()
         });
         st
+    }
+
+    #[test]
+    fn dual_stack_configs() {
+        let mut st = sample();
+        st.settings.ipv6 = true;
+        st.settings.vpn_cidr6 = "fd12:3456:789a::/64".parse().unwrap();
+        let server = render_server_conf(&st);
+        assert!(server.contains("AllowedIPs = 10.0.0.2/32, fd12:3456:789a::2/128"));
+        let client = render_client_conf(&st, &st.peers[0]);
+        assert!(client.contains("Address = 10.0.0.2/32, fd12:3456:789a::2/128"));
+        assert!(client.contains("fd12:3456:789a::/64"));
     }
 
     #[test]

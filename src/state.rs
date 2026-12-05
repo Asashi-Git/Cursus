@@ -4,11 +4,11 @@
 //! written atomically with mode 0600 because it holds private keys.
 
 use anyhow::{bail, Context, Result};
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/cursus/state.json";
@@ -47,6 +47,38 @@ pub struct Settings {
     /// Let LAN hosts open connections to VPN clients (routed mode).
     #[serde(default)]
     pub lan_to_clients: bool,
+    /// IPv6 inside the tunnel (dual stack).
+    #[serde(default)]
+    pub ipv6: bool,
+    /// IPv6 network of the tunnel (a random ULA prefix by default).
+    #[serde(default = "random_ula")]
+    pub vpn_cidr6: Ipv6Net,
+    /// Masquerade IPv6 client traffic (NAT66): needed to reach the IPv6
+    /// Internet from a ULA prefix. Off = routed IPv6.
+    #[serde(default = "yes")]
+    pub nat6: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Random RFC 4193 unique local /64 prefix: fd + 40 random bits.
+pub fn random_ula() -> Ipv6Net {
+    use rand::RngCore;
+    let mut b = [0u8; 5];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    let addr = Ipv6Addr::new(
+        0xfd00 | u16::from(b[0]),
+        u16::from_be_bytes([b[1], b[2]]),
+        u16::from_be_bytes([b[3], b[4]]),
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
+    Ipv6Net::new(addr, 64).expect("valid prefix length")
 }
 
 impl Default for Settings {
@@ -65,6 +97,9 @@ impl Default for Settings {
             keepalive: 25,
             client_isolation: false,
             lan_to_clients: false,
+            ipv6: false,
+            vpn_cidr6: random_ula(),
+            nat6: true,
         }
     }
 }
@@ -76,6 +111,32 @@ impl Settings {
             .hosts()
             .next()
             .unwrap_or(self.vpn_cidr.network())
+    }
+
+    /// IPv6 address matching an IPv4 address of the tunnel: the host part
+    /// is kept (10.0.0.5 -> <prefix>::5).
+    pub fn ip6_for(&self, v4: Ipv4Addr) -> Ipv6Addr {
+        let offset = u32::from(v4).wrapping_sub(u32::from(self.vpn_cidr.network()));
+        let base = u128::from(self.vpn_cidr6.trunc().network());
+        Ipv6Addr::from(base + u128::from(offset))
+    }
+
+    pub fn server_ip6(&self) -> Ipv6Addr {
+        self.ip6_for(self.server_ip())
+    }
+
+    /// The IPv6 prefix must hold as many addresses as the IPv4 network.
+    pub fn check_ipv6_prefix(&self) -> Result<()> {
+        let v4_bits = 32 - u32::from(self.vpn_cidr.prefix_len());
+        let v6_bits = 128 - u32::from(self.vpn_cidr6.prefix_len());
+        if v6_bits < v4_bits {
+            bail!(
+                "IPv6 network {} is smaller than the IPv4 network {}",
+                self.vpn_cidr6,
+                self.vpn_cidr
+            );
+        }
+        Ok(())
     }
 }
 
@@ -181,9 +242,24 @@ impl Peer {
         !self.private_key.is_empty()
     }
 
-    pub fn client_allowed_ips(&self, vpn: &Ipv4Net) -> String {
+    /// IPv6 side of AllowedIPs. Without IPv6 in the tunnel a full tunnel
+    /// still claims ::/0, so that IPv6 cannot leak outside the VPN.
+    fn allowed_ips6(&self, s: &Settings) -> Vec<String> {
+        let vpn6 = s.vpn_cidr6.trunc().to_string();
+        match (s.ipv6, self.mode, self.exclude_private) {
+            (_, TunnelMode::Full, false) => vec!["::/0".into()],
+            (false, TunnelMode::Full, true) => vec!["::/0".into()],
+            // Global unicast only: link-local and ULA of the local LAN stay local.
+            (true, TunnelMode::Full, true) => vec![vpn6, "2000::/3".into()],
+            (true, TunnelMode::Split, _) => vec![vpn6],
+            (false, TunnelMode::Split, _) => Vec::new(),
+        }
+    }
+
+    pub fn client_allowed_ips(&self, s: &Settings) -> String {
+        let vpn = &s.vpn_cidr;
         let mut nets: Vec<Ipv4Net> = match (self.mode, self.exclude_private) {
-            (TunnelMode::Full, false) => return "0.0.0.0/0, ::/0".into(),
+            (TunnelMode::Full, false) => vec!["0.0.0.0/0".parse().unwrap()],
             (TunnelMode::Full, true) => {
                 let private: Vec<Ipv4Net> =
                     PRIVATE_NETS.iter().map(|n| n.parse().unwrap()).collect();
@@ -199,9 +275,7 @@ impl Peer {
             }
         }
         let mut out: Vec<String> = nets.iter().map(|n| n.to_string()).collect();
-        if self.mode == TunnelMode::Full {
-            out.push("::/0".into());
-        }
+        out.extend(self.allowed_ips6(s));
         out.join(", ")
     }
 }
@@ -415,11 +489,11 @@ mod tests {
 
     #[test]
     fn full_tunnel_without_private_networks() {
-        let vpn: Ipv4Net = "10.0.0.0/24".parse().unwrap();
+        let s = Settings::default();
         let mut p = peer("x", "10.0.0.2");
         p.exclude_private = true;
         p.split_networks = vec!["192.168.60.0/24".parse().unwrap()];
-        let allowed = p.client_allowed_ips(&vpn);
+        let allowed = p.client_allowed_ips(&s);
         assert!(!allowed.contains("0.0.0.0/0"));
         assert!(
             allowed.contains("10.0.0.0/24"),
@@ -496,10 +570,47 @@ mod tests {
             "192.168.1.0/24".parse().unwrap(),
             "192.168.1.7/24".parse().unwrap(),
         ];
-        let vpn: Ipv4Net = "10.0.0.0/24".parse().unwrap();
-        assert_eq!(p.client_allowed_ips(&vpn), "10.0.0.0/24, 192.168.1.0/24");
+        let s = Settings::default();
+        assert_eq!(p.client_allowed_ips(&s), "10.0.0.0/24, 192.168.1.0/24");
         p.mode = TunnelMode::Full;
-        assert_eq!(p.client_allowed_ips(&vpn), "0.0.0.0/0, ::/0");
+        assert_eq!(p.client_allowed_ips(&s), "0.0.0.0/0, ::/0");
+    }
+
+    #[test]
+    fn ipv6_addresses_follow_ipv4_and_allowed_ips() {
+        let mut s = Settings {
+            ipv6: true,
+            vpn_cidr6: "fd12:3456:789a::/64".parse().unwrap(),
+            ..Settings::default()
+        };
+        assert_eq!(s.server_ip6().to_string(), "fd12:3456:789a::1");
+        assert_eq!(
+            s.ip6_for("10.0.0.37".parse().unwrap()).to_string(),
+            "fd12:3456:789a::25"
+        );
+        let mut p = peer("x", "10.0.0.2");
+        p.mode = TunnelMode::Split;
+        p.split_networks = vec!["192.168.1.0/24".parse().unwrap()];
+        assert_eq!(
+            p.client_allowed_ips(&s),
+            "10.0.0.0/24, 192.168.1.0/24, fd12:3456:789a::/64"
+        );
+        p.mode = TunnelMode::Full;
+        p.exclude_private = true;
+        assert!(p
+            .client_allowed_ips(&s)
+            .ends_with("fd12:3456:789a::/64, 2000::/3"));
+        s.ipv6 = false;
+        assert!(p.client_allowed_ips(&s).ends_with("::/0"), "no IPv6 leak");
+
+        // A random ULA is a /64 inside fd00::/8
+        let ula = random_ula();
+        assert_eq!(ula.prefix_len(), 64);
+        assert_eq!(ula.network().segments()[0] & 0xff00, 0xfd00);
+        // The IPv6 prefix must be large enough for the IPv4 network
+        s.vpn_cidr = "10.0.0.0/16".parse().unwrap();
+        s.vpn_cidr6 = "fd00::/120".parse().unwrap();
+        assert!(s.check_ipv6_prefix().is_err());
     }
 
     #[test]

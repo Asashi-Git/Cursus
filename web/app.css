@@ -268,3 +268,5 @@ details.advanced[open] summary { margin-bottom: 4px; }
 .badges .badge { white-space: nowrap; }
 .badge.site { color: #67e8f9; border-color: rgba(103, 232, 249, .35); background: rgba(103, 232, 249, .08); }
 .badge.key { color: var(--muted); }
+.grow { flex: 1; min-width: 0; }
+.toggle-row .form-grid.inner { margin-top: 12px; }

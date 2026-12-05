@@ -132,6 +132,9 @@ struct InitArgs {
     /// Masquerade clients behind the server IP (default: keep client IPs)
     #[arg(long)]
     nat: bool,
+    /// Also carry IPv6 in the tunnel (random ULA prefix, NAT66)
+    #[arg(long)]
+    ipv6: bool,
     /// Overwrite an existing state file (keeps nothing)
     #[arg(long)]
     force: bool,
@@ -304,6 +307,7 @@ fn init(path: &Path, a: InitArgs) -> Result<()> {
     let mut settings = Settings {
         listen_port: a.port,
         nat: a.nat,
+        ipv6: a.ipv6,
         ..Settings::default()
     };
     settings.vpn_cidr = a.vpn_cidr.parse().context("invalid --vpn-cidr")?;

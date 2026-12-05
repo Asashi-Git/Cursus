@@ -35,6 +35,8 @@ cursus --state "$ST" user remove bob
 if cursus --state "$ST" user remove admin; then echo "removing the last user must fail"; exit 1; fi
 
 # Public IP detection (ifconfig.me, with fallbacks) used as the default endpoint.
-echo "distro-test-pass-1" | cursus --state /tmp/cursus-auto/state.json init --endpoint auto --password-stdin
+echo "distro-test-pass-1" | cursus --state /tmp/cursus-auto/state.json init --endpoint auto --ipv6 --password-stdin
 grep -Eq '"endpoint": "([0-9]{1,3}\.){3}[0-9]{1,3}"|"endpoint": "[0-9a-f:]+"' /tmp/cursus-auto/state.json
 echo "distro OK"
+cursus --state /tmp/cursus-auto/state.json apply --dry-run | grep -q "ip -6 address add fd"
+echo "distro OK (with IPv6)"

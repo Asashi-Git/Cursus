@@ -535,6 +535,7 @@ struct PeerView {
     keepalive: Option<u16>,
     mtu: Option<u16>,
     endpoint_override: Option<String>,
+    ip6: Option<String>,
     expires_at: Option<u64>,
     online: bool,
     latest_handshake: u64,
@@ -543,7 +544,11 @@ struct PeerView {
     endpoint: Option<String>,
 }
 
-fn peer_view(p: &Peer, stats: &std::collections::HashMap<String, wg::PeerStats>) -> PeerView {
+fn peer_view(
+    p: &Peer,
+    settings: &state::Settings,
+    stats: &std::collections::HashMap<String, wg::PeerStats>,
+) -> PeerView {
     let s = stats.get(&p.public_key).cloned().unwrap_or_default();
     let now = state::now();
     PeerView {
@@ -565,6 +570,7 @@ fn peer_view(p: &Peer, stats: &std::collections::HashMap<String, wg::PeerStats>)
         keepalive: p.keepalive,
         mtu: p.mtu,
         endpoint_override: p.endpoint.clone(),
+        ip6: settings.ipv6.then(|| settings.ip6_for(p.ip).to_string()),
         expires_at: p.expires_at,
         online: p.active(now)
             && s.latest_handshake > 0
@@ -591,7 +597,11 @@ async fn status(
             system::peer_stats(&app.sys, &s.interface),
         )
     });
-    let views: Vec<PeerView> = st.peers.iter().map(|p| peer_view(p, &stats)).collect();
+    let views: Vec<PeerView> = st
+        .peers
+        .iter()
+        .map(|p| peer_view(p, &st.settings, &stats))
+        .collect();
     let report = app.last_report.lock().await.clone();
     let forwarding = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
         .map(|v| v.trim() == "1")
@@ -611,6 +621,12 @@ async fn status(
         "wan_interface": net.wan_interface,
         "lan_ip": net.lan_ip,
         "route_hint": system::route_hint(s, &net.lan_ip),
+        "ipv6": s.ipv6,
+        "nat6": s.nat6,
+        "vpn_cidr6": s.vpn_cidr6.trunc().to_string(),
+        "server_ip6": s.server_ip6().to_string(),
+        "lan_ip6": net.lan_ip6,
+        "route_hint6": format!("{} via {}", s.vpn_cidr6.trunc(), if net.lan_ip6.is_empty() { "<server LAN IPv6>" } else { &net.lan_ip6 }),
         "forwarding": forwarding,
         "apply_enabled": app.apply_enabled,
         "peers_total": views.len(),
@@ -630,7 +646,10 @@ async fn list_peers(
     let stats =
         tokio::task::block_in_place(|| system::peer_stats(&app.sys, &st.settings.interface));
     Ok(Json(
-        st.peers.iter().map(|p| peer_view(p, &stats)).collect(),
+        st.peers
+            .iter()
+            .map(|p| peer_view(p, &st.settings, &stats))
+            .collect(),
     ))
 }
 
@@ -645,7 +664,7 @@ async fn get_peer(
     let p = st.peer(&name).ok_or_else(not_found)?;
     let stats =
         tokio::task::block_in_place(|| system::peer_stats(&app.sys, &st.settings.interface));
-    Ok(Json(peer_view(p, &stats)))
+    Ok(Json(peer_view(p, &st.settings, &stats)))
 }
 
 fn not_found() -> ApiError {
@@ -913,7 +932,7 @@ async fn create_peer(
     tracing::info!(name = %peer.name, ip = %peer.ip, "client created");
     Ok((
         StatusCode::CREATED,
-        Json(peer_view(&peer, &Default::default())),
+        Json(peer_view(&peer, &st.settings, &Default::default())),
     ))
 }
 
@@ -933,7 +952,7 @@ async fn update_peer(
         *slot = p.clone();
     }
     commit(&app, &mut st, new).await?;
-    Ok(Json(peer_view(&p, &Default::default())))
+    Ok(Json(peer_view(&p, &st.settings, &Default::default())))
 }
 
 async fn delete_peer(
@@ -970,7 +989,7 @@ async fn rotate_peer(
     if p.preshared_key.is_some() {
         p.preshared_key = Some(wg::generate_psk());
     }
-    let view = peer_view(p, &Default::default());
+    let view = peer_view(p, &st.settings, &Default::default());
     commit(&app, &mut st, new).await?;
     Ok(Json(view))
 }
@@ -1039,6 +1058,9 @@ struct SettingsInput {
     keepalive: Option<u16>,
     client_isolation: Option<bool>,
     lan_to_clients: Option<bool>,
+    ipv6: Option<bool>,
+    vpn_cidr6: Option<String>,
+    nat6: Option<bool>,
 }
 
 async fn get_settings(
@@ -1132,6 +1154,21 @@ fn apply_settings(st: &mut State, i: SettingsInput) -> Result<()> {
     if let Some(v) = i.lan_to_clients {
         s.lan_to_clients = v;
     }
+    if let Some(c) = i.vpn_cidr6 {
+        let net: ipnet::Ipv6Net = c.trim().parse().context("invalid IPv6 network")?;
+        let net = net.trunc();
+        if !(48..=120).contains(&net.prefix_len()) {
+            bail!("IPv6 network prefix must be between /48 and /120");
+        }
+        s.vpn_cidr6 = net;
+    }
+    if let Some(v) = i.ipv6 {
+        s.ipv6 = v;
+    }
+    if let Some(v) = i.nat6 {
+        s.nat6 = v;
+    }
+    s.check_ipv6_prefix()?;
     Ok(())
 }
 

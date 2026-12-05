@@ -128,6 +128,7 @@ pub fn has_cmd(prog: &str) -> bool {
 pub struct NetInfo {
     pub wan_interface: String,
     pub lan_ip: String,
+    pub lan_ip6: String,
 }
 
 /// Parse `ip -4 route get 1.1.1.1` → (dev, src).
@@ -181,9 +182,15 @@ pub fn detect_net(sys: &Sys, settings: &Settings) -> NetInfo {
     } else {
         settings.wan_interface.clone()
     };
+    let lan_ip6 = sys
+        .query("ip", &["-6", "route", "get", "2001:4860:4860::8888"])
+        .ok()
+        .and_then(|o| parse_route_get(&o).1)
+        .unwrap_or_default();
     NetInfo {
         wan_interface: wan,
         lan_ip: src.unwrap_or_default(),
+        lan_ip6,
     }
 }
 
@@ -207,9 +214,20 @@ pub fn resolve_backend(wanted: &FirewallBackend) -> FirewallBackend {
     }
 }
 
-/// One forwarding rule, rendered for nftables or iptables.
+/// Address family a rule applies to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Family {
+    /// No address match: valid for both IPv4 and IPv6.
+    #[default]
+    Any,
+    V4,
+    V6,
+}
+
+/// One forwarding rule, rendered for nftables or iptables/ip6tables.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FwdRule {
+    pub family: Family,
     pub iif: bool,
     pub oif: bool,
     pub saddr: Option<String>,
@@ -224,16 +242,27 @@ pub struct FwdRule {
 pub fn forward_rules(st: &State) -> Vec<FwdRule> {
     let s = &st.settings;
     let vpn = s.vpn_cidr.trunc().to_string();
+    let vpn6 = s.vpn_cidr6.trunc().to_string();
     let now = crate::state::now();
     let active: Vec<_> = st.peers.iter().filter(|p| p.active(now)).collect();
     let mut rules = Vec::new();
     if s.client_isolation {
         rules.push(FwdRule {
+            family: Family::V4,
             iif: true,
             oif: true,
             daddr: Some(vpn.clone()),
             ..Default::default()
         });
+        if s.ipv6 {
+            rules.push(FwdRule {
+                family: Family::V6,
+                iif: true,
+                oif: true,
+                daddr: Some(vpn6.clone()),
+                ..Default::default()
+            });
+        }
     }
     for p in active
         .iter()
@@ -244,6 +273,7 @@ pub fn forward_rules(st: &State) -> Vec<FwdRule> {
         allowed.extend(p.split_networks.iter().map(|n| n.trunc().to_string()));
         for net in allowed {
             rules.push(FwdRule {
+                family: Family::V4,
                 iif: true,
                 saddr: Some(src.clone()),
                 daddr: Some(net),
@@ -252,10 +282,29 @@ pub fn forward_rules(st: &State) -> Vec<FwdRule> {
             });
         }
         rules.push(FwdRule {
+            family: Family::V4,
             iif: true,
             saddr: Some(src),
             ..Default::default()
         });
+        if s.ipv6 {
+            // Split networks are IPv4: over IPv6 only the tunnel is allowed.
+            let src6 = format!("{}/128", s.ip6_for(p.ip));
+            rules.push(FwdRule {
+                family: Family::V6,
+                iif: true,
+                saddr: Some(src6.clone()),
+                daddr: Some(vpn6.clone()),
+                accept: true,
+                ..Default::default()
+            });
+            rules.push(FwdRule {
+                family: Family::V6,
+                iif: true,
+                saddr: Some(src6),
+                ..Default::default()
+            });
+        }
     }
     rules.push(FwdRule {
         iif: true,
@@ -277,6 +326,7 @@ pub fn forward_rules(st: &State) -> Vec<FwdRule> {
     } else {
         for net in active.iter().flat_map(|p| p.routed_networks.iter()) {
             rules.push(FwdRule {
+                family: Family::V4,
                 oif: true,
                 daddr: Some(net.trunc().to_string()),
                 accept: true,
@@ -295,11 +345,12 @@ fn nft_rule(r: &FwdRule, wg: &str) -> String {
     if r.oif {
         parts.push(format!("oifname \"{wg}\""));
     }
+    let ip = if r.family == Family::V6 { "ip6" } else { "ip" };
     if let Some(a) = &r.saddr {
-        parts.push(format!("ip saddr {a}"));
+        parts.push(format!("{ip} saddr {a}"));
     }
     if let Some(a) = &r.daddr {
-        parts.push(format!("ip daddr {a}"));
+        parts.push(format!("{ip} daddr {a}"));
     }
     if r.established {
         parts.push("ct state established,related".into());
@@ -350,44 +401,87 @@ pub fn nft_ruleset(st: &State, wan: &str) -> String {
         r.push_str(&format!("    {}\n", nft_rule(&rule, wg)));
     }
     r.push_str("  }\n");
-    if s.nat {
+    let nat6 = s.ipv6 && s.nat6;
+    if s.nat || nat6 {
         r.push_str("  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n");
         let out = if wan.is_empty() {
             String::new()
         } else {
             format!("oifname \"{wan}\" ")
         };
-        r.push_str(&format!(
-            "    {out}ip saddr {} masquerade\n  }}\n",
-            s.vpn_cidr.trunc()
-        ));
+        if s.nat {
+            r.push_str(&format!(
+                "    {out}ip saddr {} masquerade\n",
+                s.vpn_cidr.trunc()
+            ));
+        }
+        if nat6 {
+            r.push_str(&format!(
+                "    {out}ip6 saddr {} masquerade\n",
+                s.vpn_cidr6.trunc()
+            ));
+        }
+        r.push_str("  }\n");
     }
     r.push_str("}\n");
     r
 }
 
-/// (table, chain, rule args) triples for the iptables backend.
-pub fn iptables_rules(st: &State, wan: &str) -> Vec<(&'static str, &'static str, Vec<String>)> {
+pub const IPT4: &str = "iptables";
+pub const IPT6: &str = "ip6tables";
+
+/// (binary, table, chain, rule args) for the iptables backend: rules for
+/// both families go to iptables and, with IPv6 on, to ip6tables.
+pub type IptRule = (&'static str, &'static str, &'static str, Vec<String>);
+
+pub fn iptables_rules(st: &State, wan: &str) -> Vec<IptRule> {
     let s = &st.settings;
+    let bins_for = |f: Family| -> Vec<&'static str> {
+        match f {
+            Family::V4 => vec![IPT4],
+            Family::V6 => vec![IPT6],
+            Family::Any if s.ipv6 => vec![IPT4, IPT6],
+            Family::Any => vec![IPT4],
+        }
+    };
     let port = s.listen_port.to_string();
-    let mut v = vec![(
-        "filter",
-        CHAIN_IN,
-        vec!["-p", "udp", "--dport", &port, "-j", "ACCEPT"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-    )];
+    let input: Vec<String> = ["-p", "udp", "--dport", &port, "-j", "ACCEPT"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut v: Vec<IptRule> = bins_for(Family::Any)
+        .into_iter()
+        .map(|b| (b, "filter", CHAIN_IN, input.clone()))
+        .collect();
     for rule in forward_rules(st) {
-        v.push(("filter", CHAIN_FWD, iptables_rule(&rule, &s.interface)));
+        let args = iptables_rule(&rule, &s.interface);
+        for b in bins_for(rule.family) {
+            v.push((b, "filter", CHAIN_FWD, args.clone()));
+        }
     }
-    if s.nat {
-        let mut rule = vec!["-s".to_string(), s.vpn_cidr.trunc().to_string()];
+    let masquerade = |src: String| {
+        let mut rule = vec!["-s".to_string(), src];
         if !wan.is_empty() {
             rule.extend(["-o".to_string(), wan.to_string()]);
         }
         rule.extend(["-j".to_string(), "MASQUERADE".to_string()]);
-        v.push(("nat", CHAIN_NAT, rule));
+        rule
+    };
+    if s.nat {
+        v.push((
+            IPT4,
+            "nat",
+            CHAIN_NAT,
+            masquerade(s.vpn_cidr.trunc().to_string()),
+        ));
+    }
+    if s.ipv6 && s.nat6 {
+        v.push((
+            IPT6,
+            "nat",
+            CHAIN_NAT,
+            masquerade(s.vpn_cidr6.trunc().to_string()),
+        ));
     }
     v
 }
@@ -409,11 +503,27 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
     // 1. IP forwarding (runtime + persistent).
     sys.write_file("/proc/sys/net/ipv4/ip_forward", "1", false)
         .context("cannot enable IPv4 forwarding")?;
-    if let Err(e) = sys.write_file(
-        SYSCTL_FILE,
-        "# Managed by Cursus: route VPN client traffic\nnet.ipv4.ip_forward = 1\n",
-        false,
-    ) {
+    let mut sysctl =
+        String::from("# Managed by Cursus: route VPN client traffic\nnet.ipv4.ip_forward = 1\n");
+    if s.ipv6 {
+        let wan = &net.wan_interface;
+        // With forwarding on, the kernel ignores router advertisements unless
+        // accept_ra = 2: keep the host's own IPv6 default route (SLAAC).
+        if !wan.is_empty() {
+            let _ = sys.write_file(
+                &format!("/proc/sys/net/ipv6/conf/{wan}/accept_ra"),
+                "2",
+                false,
+            );
+            if !wan.contains('.') {
+                sysctl.push_str(&format!("net.ipv6.conf.{wan}.accept_ra = 2\n"));
+            }
+        }
+        sys.write_file("/proc/sys/net/ipv6/conf/all/forwarding", "1", false)
+            .context("cannot enable IPv6 forwarding (is IPv6 disabled on this host?)")?;
+        sysctl.push_str("net.ipv6.conf.all.forwarding = 1\n");
+    }
+    if let Err(e) = sys.write_file(SYSCTL_FILE, &sysctl, false) {
         warnings.push(format!("forwarding not persisted: {e}"));
     }
 
@@ -433,6 +543,26 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
     let addr = format!("{}/{}", s.server_ip(), s.vpn_cidr.prefix_len());
     sys.run("ip", &["-4", "address", "flush", "dev", iface], None)?;
     sys.run("ip", &["-4", "address", "add", &addr, "dev", iface], None)?;
+    if s.ipv6 {
+        let addr6 = format!("{}/{}", s.server_ip6(), s.vpn_cidr6.prefix_len());
+        sys.run(
+            "ip",
+            &["-6", "address", "flush", "dev", iface, "scope", "global"],
+            None,
+        )?;
+        sys.run(
+            "ip",
+            &["-6", "address", "add", &addr6, "dev", iface, "nodad"],
+            None,
+        )?;
+    } else {
+        // May fail on hosts without IPv6: nothing to remove then.
+        let _ = sys.run(
+            "ip",
+            &["-6", "address", "flush", "dev", iface, "scope", "global"],
+            None,
+        );
+    }
     let mtu = s.mtu.to_string();
     sys.run(
         "ip",
@@ -467,8 +597,14 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
         );
         let _ = sys.run("firewall-cmd", &["--add-port", &port], None);
     }
-    if s.nat && net.wan_interface.is_empty() {
+    if (s.nat || (s.ipv6 && s.nat6)) && net.wan_interface.is_empty() {
         warnings.push("NAT enabled but no WAN interface detected".into());
+    }
+    if s.ipv6 && !s.nat6 {
+        warnings.push(format!(
+            "routed IPv6: route {} to this server on your router",
+            s.vpn_cidr6.trunc()
+        ));
     }
     Ok(ApplyReport {
         backend,
@@ -512,29 +648,52 @@ fn sync_site_routes(sys: &Sys, st: &State) -> Result<()> {
     Ok(())
 }
 
+const IPT_HOOKS: [(&str, &str, &str); 3] = [
+    ("filter", CHAIN_IN, "INPUT"),
+    ("filter", CHAIN_FWD, "FORWARD"),
+    ("nat", CHAIN_NAT, "POSTROUTING"),
+];
+
 fn apply_iptables(sys: &Sys, st: &State, wan: &str) -> Result<()> {
-    let hooks = [
-        ("filter", CHAIN_IN, "INPUT"),
-        ("filter", CHAIN_FWD, "FORWARD"),
-        ("nat", CHAIN_NAT, "POSTROUTING"),
-    ];
-    for (table, chain, parent) in hooks {
-        let _ = sys.run("iptables", &["-w", "-t", table, "-N", chain], None); // may exist
-        sys.run("iptables", &["-w", "-t", table, "-F", chain], None)?;
-        if !sys.ok("iptables", &["-w", "-t", table, "-C", parent, "-j", chain]) {
-            sys.run(
-                "iptables",
-                &["-w", "-t", table, "-I", parent, "1", "-j", chain],
-                None,
-            )?;
+    let mut bins = vec![IPT4];
+    if st.settings.ipv6 {
+        bins.push(IPT6);
+    }
+    for bin in &bins {
+        for (table, chain, parent) in IPT_HOOKS {
+            let _ = sys.run(bin, &["-w", "-t", table, "-N", chain], None); // may exist
+            sys.run(bin, &["-w", "-t", table, "-F", chain], None)
+                .with_context(|| format!("{bin} is required for this configuration"))?;
+            if !sys.ok(bin, &["-w", "-t", table, "-C", parent, "-j", chain]) {
+                sys.run(
+                    bin,
+                    &["-w", "-t", table, "-I", parent, "1", "-j", chain],
+                    None,
+                )?;
+            }
         }
     }
-    for (table, chain, rule) in iptables_rules(st, wan) {
+    if !st.settings.ipv6 {
+        // IPv6 turned off: leave no Cursus rule in ip6tables.
+        remove_iptables_chains(sys, IPT6);
+    }
+    for (bin, table, chain, rule) in iptables_rules(st, wan) {
         let mut args = vec!["-w", "-t", table, "-A", chain];
         args.extend(rule.iter().map(String::as_str));
-        sys.run("iptables", &args, None)?;
+        sys.run(bin, &args, None)?;
     }
     Ok(())
+}
+
+fn remove_iptables_chains(sys: &Sys, bin: &str) {
+    if !has_cmd(bin) {
+        return;
+    }
+    for (table, chain, parent) in IPT_HOOKS {
+        let _ = sys.run(bin, &["-w", "-t", table, "-D", parent, "-j", chain], None);
+        let _ = sys.run(bin, &["-w", "-t", table, "-F", chain], None);
+        let _ = sys.run(bin, &["-w", "-t", table, "-X", chain], None);
+    }
 }
 
 pub fn teardown(sys: &Sys, st: &State) -> Result<()> {
@@ -545,19 +704,8 @@ pub fn teardown(sys: &Sys, st: &State) -> Result<()> {
             let _ = sys.run("nft", &["delete", "table", "inet", "cursus"], None);
         }
         FirewallBackend::Iptables => {
-            for (table, chain, parent) in [
-                ("filter", CHAIN_IN, "INPUT"),
-                ("filter", CHAIN_FWD, "FORWARD"),
-                ("nat", CHAIN_NAT, "POSTROUTING"),
-            ] {
-                let _ = sys.run(
-                    "iptables",
-                    &["-w", "-t", table, "-D", parent, "-j", chain],
-                    None,
-                );
-                let _ = sys.run("iptables", &["-w", "-t", table, "-F", chain], None);
-                let _ = sys.run("iptables", &["-w", "-t", table, "-X", chain], None);
-            }
+            remove_iptables_chains(sys, IPT4);
+            remove_iptables_chains(sys, IPT6);
         }
         _ => {}
     }
@@ -720,7 +868,67 @@ mod tests {
         assert!(nft.contains("udp dport 51820 accept"));
         assert!(iptables_rules(&s, "eth0")
             .iter()
-            .all(|(_, _, r)| !r.contains(&"MASQUERADE".to_string())));
+            .all(|(_, _, _, r)| !r.contains(&"MASQUERADE".to_string())));
+    }
+
+    #[test]
+    fn dual_stack_firewall_and_nat66() {
+        use crate::state::{Peer, TunnelMode};
+        let mut st = state_with(Settings {
+            ipv6: true,
+            vpn_cidr6: "fd12:3456:789a::/64".parse().unwrap(),
+            client_isolation: true,
+            ..Settings::default()
+        });
+        st.peers.push(Peer {
+            name: "laptop".into(),
+            ip: "10.0.0.2".parse().unwrap(),
+            mode: TunnelMode::Split,
+            split_networks: vec!["192.168.60.0/24".parse().unwrap()],
+            restrict: true,
+            ..Default::default()
+        });
+        let rules = iptables_rules(&st, "eth0");
+        let v6: Vec<String> = rules
+            .iter()
+            .filter(|(b, _, c, _)| *b == IPT6 && *c == CHAIN_FWD)
+            .map(|(_, _, _, r)| r.join(" "))
+            .collect();
+        assert_eq!(
+            v6,
+            [
+                "-i wg0 -o wg0 -d fd12:3456:789a::/64 -j DROP",
+                "-i wg0 -s fd12:3456:789a::2/128 -d fd12:3456:789a::/64 -j ACCEPT",
+                "-i wg0 -s fd12:3456:789a::2/128 -j DROP",
+                "-i wg0 -j ACCEPT",
+                "-o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            ]
+        );
+        // IPv4-only rules never reach ip6tables, and the reverse.
+        assert!(v6.iter().all(|r| !r.contains("10.0.0.")));
+        assert!(rules.iter().any(|(b, t, _, r)| *b == IPT6
+            && *t == "nat"
+            && r.join(" ") == "-s fd12:3456:789a::/64 -o eth0 -j MASQUERADE"));
+        assert!(rules
+            .iter()
+            .any(|(b, _, c, _)| *b == IPT6 && *c == CHAIN_IN));
+
+        let nft = nft_ruleset(&st, "eth0");
+        assert!(nft.contains("ip6 saddr fd12:3456:789a::2/128 drop"));
+        assert!(nft.contains("oifname \"eth0\" ip6 saddr fd12:3456:789a::/64 masquerade"));
+        assert!(
+            !nft.contains("ip saddr 10.0.0.0/24 masquerade"),
+            "IPv4 stays routed"
+        );
+
+        st.settings.nat6 = false;
+        assert!(!iptables_rules(&st, "eth0")
+            .iter()
+            .any(|(_, t, _, _)| *t == "nat"));
+        st.settings.ipv6 = false;
+        assert!(iptables_rules(&st, "eth0")
+            .iter()
+            .all(|(b, _, _, _)| *b == IPT4));
     }
 
     fn state_with(settings: Settings) -> State {
@@ -730,8 +938,8 @@ mod tests {
     fn rules_text(st: &State) -> Vec<String> {
         iptables_rules(st, "eth0")
             .into_iter()
-            .filter(|(_, c, _)| *c == CHAIN_FWD)
-            .map(|(_, _, r)| r.join(" "))
+            .filter(|(b, _, c, _)| *b == IPT4 && *c == CHAIN_FWD)
+            .map(|(_, _, _, r)| r.join(" "))
             .collect()
     }
 
@@ -795,10 +1003,10 @@ mod tests {
         assert!(nft.contains("oifname \"eth0\" ip saddr 10.0.0.0/24 masquerade"));
         let nat: Vec<_> = iptables_rules(&s, "eth0")
             .into_iter()
-            .filter(|(t, _, _)| *t == "nat")
+            .filter(|(_, t, _, _)| *t == "nat")
             .collect();
         assert_eq!(nat.len(), 1);
-        assert_eq!(nat[0].2.join(" "), "-s 10.0.0.0/24 -o eth0 -j MASQUERADE");
+        assert_eq!(nat[0].3.join(" "), "-s 10.0.0.0/24 -o eth0 -j MASQUERADE");
     }
 
     #[test]

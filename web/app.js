@@ -279,7 +279,8 @@ function renderDashboard() {
   $("#st-mode").textContent = s.nat ? "NAT" : "Routé";
   $("#st-endpoint").textContent = `${s.endpoint}:${s.listen_port}`;
   $("#st-cidr").textContent = s.vpn_cidr;
-  $("#st-server-ip").textContent = s.server_ip;
+  $("#st-server-ip").textContent = s.ipv6 ? `${s.server_ip} · ${s.server_ip6}` : s.server_ip;
+  $("#st-ipv6").textContent = s.ipv6 ? `${s.vpn_cidr6} (${s.nat6 ? "NAT66" : "routé"})` : "désactivé";
   $("#st-wan").textContent = s.wan_interface || "non détectée";
   $("#st-lan").textContent = s.lan_ip || "non détectée";
   $("#st-fw").textContent = s.firewall || (s.apply_enabled ? "–" : "non géré (mode démo)");
@@ -306,6 +307,15 @@ function renderDashboard() {
          <li><em>System › Routing › Static Routes</em> : réseau <span class="mono">${esc(s.vpn_cidr)}</span> via cette passerelle.</li>
          <li>Pour l'accès Internet en tunnel complet, le NAT sortant automatique de pfSense couvre ce réseau.</li>
        </ol>`;
+  if (s.ipv6) {
+    $("#routing-explain").insertAdjacentHTML("beforeend", s.nat6
+      ? `<p class="muted spaced">IPv6 : NAT66, les clients sortent avec l'IPv6 du serveur.</p>`
+      : `<div class="callout">
+           <div class="row"><span class="muted">IPv6 routé : route à créer sur votre routeur</span>
+             <button class="btn btn-ghost btn-xs" data-action="copy" data-copy="${esc(s.route_hint6)}">Copier</button></div>
+           <code>${esc(s.route_hint6)}</code>
+         </div>`);
+  }
 }
 
 // --- Clients -------------------------------------------------------------------
@@ -346,7 +356,7 @@ function renderClients() {
       return `<tr>
         <td><div class="client-name"><span class="dot ${dot}"></span><div>${n}<span class="badges">${badges.join("")}</span>
           <span class="sub">${sub}</span></div></div></td>
-        <td class="mono">${esc(p.ip)}${p.routed_networks.length ? `<span class="sub mono">+ ${esc(p.routed_networks.join(", "))}</span>` : ""}</td>
+        <td class="mono">${esc(p.ip)}${p.ip6 ? `<span class="sub mono">${esc(p.ip6)}</span>` : ""}${p.routed_networks.length ? `<span class="sub mono">+ ${esc(p.routed_networks.join(", "))}</span>` : ""}</td>
         <td>${mode}</td>
         <td>${ago(p.latest_handshake)}</td>
         <td><span class="sub">↓ ${bytes(p.rx_bytes)}</span><span class="sub">↑ ${bytes(p.tx_bytes)}</span></td>
@@ -534,6 +544,11 @@ async function loadSettings() {
   ui.settings = await api("GET", "/api/settings");
 }
 
+function updateIpv6Box() {
+  const f = $("#settings-form");
+  $$(".ipv6-only", f).forEach((el) => el.classList.toggle("hidden", !f.ipv6.checked));
+}
+$("#settings-form [name=ipv6]").addEventListener("change", updateIpv6Box);
 function fillSettings() {
   const s = ui.settings;
   const f = $("#settings-form");
@@ -546,6 +561,10 @@ function fillSettings() {
   f.nat.checked = s.nat;
   f.client_isolation.checked = !!s.client_isolation;
   f.lan_to_clients.checked = !!s.lan_to_clients;
+  f.ipv6.checked = !!s.ipv6;
+  f.vpn_cidr6.value = s.vpn_cidr6 || "";
+  f.nat6.checked = s.nat6 !== false;
+  updateIpv6Box();
   f.firewall.value = s.firewall;
   f.wan_interface.value = s.wan_interface;
   f.mtu.value = s.mtu;
@@ -565,6 +584,9 @@ $("#settings-form").addEventListener("submit", async (e) => {
     nat: f.nat.checked,
     client_isolation: f.client_isolation.checked,
     lan_to_clients: f.lan_to_clients.checked,
+    ipv6: f.ipv6.checked,
+    vpn_cidr6: f.vpn_cidr6.value.trim(),
+    nat6: f.nat6.checked,
     firewall: f.firewall.value,
     wan_interface: f.wan_interface.value.trim(),
     mtu: Number(f.mtu.value),

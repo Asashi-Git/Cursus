@@ -20,7 +20,7 @@ WORK="$(mktemp -d)"
 STATE="$WORK/state.json"
 API="https://127.0.0.1:8443"
 PASS="e2e-password-1234"
-SRV_PID=""; HTTP_PID=""; REL_PID=""
+SRV_PID=""; HTTP_PID=""; REL_PID=""; HTTP6_PID=""
 
 step() { printf '\n\033[1;35m==> %s\033[0m\n' "$*"; }
 fail() { E2E_FAILED=1; printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -29,6 +29,7 @@ cleanup() {
   set +e
   [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null
   [ -n "$REL_PID" ] && kill "$REL_PID" 2>/dev/null
+  [ -n "$HTTP6_PID" ] && kill "$HTTP6_PID" 2>/dev/null
   [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
   "$BIN" --state "$STATE" down >/dev/null 2>&1
   ip netns del client 2>/dev/null; ip netns del lan 2>/dev/null
@@ -191,6 +192,58 @@ step "Client isolation"
 iptables -S CURSUS-FORWARD | grep -q -- '-i wg0 -o wg0 -d 10.0.0.0/24 -j DROP' || fail "isolation rule missing"
 [ "$(seen_by_lan)" = "10.0.0.2" ] || fail "isolation must not block the LAN"
 "${C[@]}" -f -X PUT -d '{"client_isolation":false}' "$API/api/settings" >/dev/null
+
+step "IPv6 in the tunnel: routed, then NAT66"
+V6NET="fd12:3456:789a::/64"
+ip addr add fd99::1/64 dev veth-lan nodad
+ip -n lan addr add fd99::2/64 dev eth0 nodad
+ip -n lan -6 route add "$V6NET" via fd99::1
+"${C[@]}" -f -X PUT -d "{\"ipv6\":true,\"vpn_cidr6\":\"$V6NET\",\"nat6\":false}" "$API/api/settings" >/dev/null \
+  || fail "cannot enable IPv6"
+ip -6 addr show dev wg0 | grep -q "fd12:3456:789a::1/64" || fail "wg0 has no IPv6 address"
+[ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 1 ] || fail "IPv6 forwarding not enabled"
+ip6tables -S CURSUS-FORWARD | grep -q -- '-i wg0 -j ACCEPT' || fail "ip6tables rules missing"
+wg show wg0 allowed-ips | grep -q "fd12:3456:789a::2/128" || fail "client IPv6 not in AllowedIPs"
+# Full tunnel for alice, so that the client claims ::/0.
+"${C[@]}" -f -X PATCH -d '{"mode":"full"}' "$API/api/peers/alice" >/dev/null
+"${C[@]}" -f "$API/api/peers/alice/config" >"$WORK/alice6.conf"
+grep -q "Address = 10.0.0.2/32, fd12:3456:789a::2/128" "$WORK/alice6.conf" || fail "no IPv6 in client Address"
+wg-quick strip "$WORK/alice6.conf" >"$WORK/alice6.wg"
+ip netns exec client wg setconf wgc "$WORK/alice6.wg"
+ip -n client -6 addr add fd12:3456:789a::2/128 dev wgc nodad
+ip -n client -6 route add "$V6NET" dev wgc
+ip -n client -6 route add fd99::/64 dev wgc
+cat >"$WORK/srv6.py" <<'EOF'
+import http.server, socket
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.client_address[0].encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+class S6(http.server.HTTPServer):
+    address_family = socket.AF_INET6
+S6(("fd99::2", 8001), H).serve_forever()
+EOF
+ip netns exec lan python3 "$WORK/srv6.py" &
+HTTP6_PID=$!
+sleep 1
+seen6() { ip netns exec client curl -s -g --max-time 5 "http://[fd99::2]:8001/" || true; }
+src="$(seen6)"
+echo "LAN host saw over IPv6: ${src:-nothing}"
+[ "$src" = "fd12:3456:789a::2" ] || fail "routed IPv6: expected fd12:3456:789a::2, got '$src'"
+"${C[@]}" -f -X PUT -d '{"nat6":true,"wan_interface":"veth-lan"}' "$API/api/settings" >/dev/null
+ip6tables -t nat -S CURSUS-POSTROUTING | grep -q MASQUERADE || fail "NAT66 rule missing"
+conntrack -F >/dev/null 2>&1 || true
+src="$(seen6)"
+echo "LAN host saw over IPv6 with NAT66: ${src:-nothing}"
+[ "$src" = "fd99::1" ] || fail "NAT66: expected fd99::1, got '$src'"
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "IPv4 must stay routed while NAT66 is on"
+kill "$HTTP6_PID" 2>/dev/null || true
+"${C[@]}" -f -X PUT -d '{"ipv6":false,"nat6":true,"wan_interface":""}' "$API/api/settings" >/dev/null
+if ip -6 addr show dev wg0 scope global | grep -q inet6; then fail "IPv6 address left on wg0"; fi
+if ip6tables -S 2>/dev/null | grep -q CURSUS; then fail "ip6tables rules left after disabling IPv6"; fi
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "IPv4 broken after disabling IPv6"
 
 step "nftables backend renders and loads"
 if command -v nft >/dev/null; then

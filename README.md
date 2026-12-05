@@ -25,6 +25,9 @@ une interface web moderne (thème sombre) protégée par mot de passe **et** dou
   - IP fixe, keepalive, MTU et point d'accès propres au client, description, date d'expiration ;
   - DNS avec domaines de recherche.
 - **Pare-feu** : isolation des clients entre eux, et connexions LAN → clients autorisables.
+- **IPv6 dans le tunnel (double pile)**, en option : préfixe ULA aléatoire, chaque client reçoit
+  l'IPv6 qui correspond à son IPv4 (`10.0.0.5` → `fd…::5`), NAT66 vers Internet ou IPv6 routé.
+  Sans IPv6, un tunnel complet bloque l'IPv6 du client pour éviter les fuites.
 - **IP des clients conservée (mode routé)** : le trafic des clients traverse le serveur avec leur
   propre IP VPN (`10.0.0.x`), jamais masquée derrière l'IP du serveur. Vos règles de pare-feu
   (pfSense, …) peuvent donc cibler chaque client. Le NAT reste disponible en option.
