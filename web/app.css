@@ -251,6 +251,8 @@ details summary:hover { color: var(--text); }
 .badge.ok { color: var(--ok-text); border-color: var(--ok-border); }
 .badge.new { color: var(--warn-text); border-color: var(--warn-border); }
 .badge.disabled { color: var(--danger-text); border-color: var(--danger-border); }
+.badge.up { color: var(--ok); border-color: var(--ok-border); }
+.badge.down { color: var(--danger); border-color: var(--danger-border); }
 .badges { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 2px; }
 .badges:empty { display: none; }
 .badges .badge { white-space: nowrap; }

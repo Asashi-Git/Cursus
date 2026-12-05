@@ -339,9 +339,9 @@ function renderDashboard() {
   const ifs = s.interfaces || [s];
   if (ifs.length > 1) {
     const up = ifs.filter((i) => i.up).length;
-    $("#st-iface").innerHTML = `${ifs.length} interfaces <span class="badge ${up === ifs.length ? "full" : "disabled"}">${esc(t("{n} up", { n: up }))}</span>`;
+    $("#st-iface").innerHTML = `${ifs.length} interfaces <span class="badge ${up === ifs.length ? "up" : "down"}">${esc(t("{n} up", { n: up }))}</span>`;
   } else {
-    $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "full" : "disabled"}">${esc(t(s.up ? "up" : "down"))}</span>`;
+    $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "up" : "down"}">${esc(t(s.up ? "up" : "down"))}</span>`;
   }
   $("#st-mode").textContent = s.nat ? "NAT" : t("Routed");
   $("#st-endpoint").textContent = `${s.endpoint}:${s.listen_port}`;
