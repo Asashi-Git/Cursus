@@ -142,6 +142,35 @@ pub fn parse_route_get(out: &str) -> (Option<String>, Option<String>) {
     (after("dev"), after("src"))
 }
 
+/// Services queried, in order, to learn the public IP (like `curl ifconfig.me`).
+const PUBLIC_IP_SERVICES: [&str; 3] = [
+    "https://ifconfig.me/ip",
+    "https://api.ipify.org",
+    "https://icanhazip.com",
+];
+
+/// Public IP address of this network, as seen from the Internet.
+pub fn detect_public_ip() -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(4))
+        .user_agent(concat!("cursus/", env!("CARGO_PKG_VERSION")))
+        .build();
+    PUBLIC_IP_SERVICES.iter().find_map(|url| {
+        let body = agent.get(url).call().ok()?.into_string().ok()?;
+        parse_public_ip(&body)
+    })
+}
+
+/// Accept only a bare IP address (a service may answer with HTML or errors).
+pub fn parse_public_ip(body: &str) -> Option<String> {
+    let ip: std::net::IpAddr = body.trim().parse().ok()?;
+    let private = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_unspecified(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+    };
+    (!private).then(|| ip.to_string())
+}
+
 pub fn detect_net(sys: &Sys, settings: &Settings) -> NetInfo {
     let (dev, src) = sys
         .query("ip", &["-4", "route", "get", "1.1.1.1"])
@@ -561,6 +590,21 @@ mod tests {
             .collect();
         assert_eq!(nat.len(), 1);
         assert_eq!(nat[0].2.join(" "), "-s 10.0.0.0/24 -o eth0 -j MASQUERADE");
+    }
+
+    #[test]
+    fn public_ip_answers_are_validated() {
+        assert_eq!(
+            parse_public_ip("203.0.113.7\n").as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(
+            parse_public_ip(" 2001:db8::1 ").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(parse_public_ip("<html>blocked</html>"), None);
+        assert_eq!(parse_public_ip("192.168.1.10"), None);
+        assert_eq!(parse_public_ip(""), None);
     }
 
     #[test]

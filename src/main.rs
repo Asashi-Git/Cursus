@@ -61,7 +61,7 @@ enum Cmd {
 
 #[derive(Args)]
 struct InitArgs {
-    /// Public host (IP or FQDN) clients connect to
+    /// Public host (IP or FQDN) clients connect to; "auto" = detect via ifconfig.me
     #[arg(long)]
     endpoint: Option<String>,
     #[arg(long, default_value = "admin")]
@@ -209,9 +209,20 @@ fn init(path: &Path, a: InitArgs) -> Result<()> {
     settings.vpn_cidr = a.vpn_cidr.parse().context("invalid --vpn-cidr")?;
     settings.vpn_cidr = settings.vpn_cidr.trunc();
     let endpoint = match a.endpoint {
+        Some(e) if e == "auto" => {
+            let ip = system::detect_public_ip().context(
+                "cannot detect the public IP (ifconfig.me unreachable); pass --endpoint",
+            )?;
+            println!("Detected public IP: {ip}");
+            ip
+        }
         Some(e) => e,
         None if std::io::stdin().is_terminal() => {
-            let guess = system::detect_net(&system::Sys::new(false), &settings).lan_ip;
+            println!("Detecting the public IP (ifconfig.me)...");
+            let guess = system::detect_public_ip().unwrap_or_else(|| {
+                println!("Public IP not found, suggesting the LAN IP instead.");
+                system::detect_net(&system::Sys::new(false), &settings).lan_ip
+            });
             prompt(&format!(
                 "Public endpoint (IP or FQDN clients will connect to) [{guess}]: "
             ))?

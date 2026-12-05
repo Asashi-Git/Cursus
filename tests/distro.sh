@@ -23,4 +23,8 @@ cursus --state "$ST" peer show bob | grep -q "AllowedIPs = 10.0.0.0/24, 192.168.
 cursus --state "$ST" peer remove alice
 cursus --state "$ST" apply --dry-run
 cursus --state "$ST" doctor
+
+# Public IP detection (ifconfig.me, with fallbacks) used as the default endpoint.
+echo "distro-test-pass-1" | cursus --state /tmp/cursus-auto/state.json init --endpoint auto --password-stdin
+grep -Eq '"endpoint": "([0-9]{1,3}\.){3}[0-9]{1,3}"|"endpoint": "[0-9a-f:]+"' /tmp/cursus-auto/state.json
 echo "distro OK"
