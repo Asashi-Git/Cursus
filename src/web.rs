@@ -59,6 +59,7 @@ type Shared = Arc<App>;
 
 // --- Errors ---------------------------------------------------------------------
 
+#[derive(Debug)]
 pub struct ApiError(StatusCode, String);
 
 impl ApiError {
@@ -138,7 +139,10 @@ pub fn router(app: Shared) -> Router {
         )
         .route("/api/account/password", post(change_password))
         .route("/api/users", get(list_users).post(create_user))
-        .route("/api/users/{username}", axum::routing::delete(delete_user))
+        .route(
+            "/api/users/{username}",
+            axum::routing::delete(delete_user).patch(update_user),
+        )
         .route("/api/users/{username}/totp", post(reset_user_totp))
         .route("/api/update", get(get_update).post(run_update))
         .route("/api/update/check", post(check_update))
@@ -240,6 +244,46 @@ async fn guard(app: &App, method: &Method, headers: &HeaderMap) -> ApiResult<Str
         ));
     }
     Ok(username)
+}
+
+/// The signed-in account. Its role is read from the state at every request,
+/// so a role change applies right away.
+struct Caller {
+    username: String,
+    admin: bool,
+    interfaces: Vec<String>,
+}
+
+impl Caller {
+    fn manages(&self, iface: &str) -> bool {
+        self.admin || self.interfaces.iter().any(|i| i == iface)
+    }
+}
+
+async fn caller(app: &App, method: &Method, headers: &HeaderMap) -> ApiResult<Caller> {
+    let username = guard(app, method, headers).await?;
+    let st = app.state.lock().await;
+    let u = st
+        .user(&username)
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "account no longer exists"))?;
+    Ok(Caller {
+        admin: u.is_admin(),
+        interfaces: u.interfaces.clone(),
+        username,
+    })
+}
+
+/// Like `guard`, for actions reserved to administrators.
+async fn guard_admin(app: &App, method: &Method, headers: &HeaderMap) -> ApiResult<String> {
+    let c = caller(app, method, headers).await?;
+    if !c.admin {
+        return Err(forbidden_admin());
+    }
+    Ok(c.username)
+}
+
+fn forbidden_admin() -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "only an administrator can do this")
 }
 
 /// Hash checked for unknown usernames so that every login attempt costs the
@@ -519,8 +563,12 @@ async fn me(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let user = guard(&app, &method, &headers).await?;
-    Ok(Json(json!({ "username": user })))
+    let c = caller(&app, &method, &headers).await?;
+    Ok(Json(json!({
+        "username": c.username,
+        "role": if c.admin { state::Role::Admin } else { state::Role::Operator },
+        "interfaces": c.interfaces,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -569,6 +617,8 @@ struct UserView {
     username: String,
     created_at: u64,
     you: bool,
+    role: state::Role,
+    interfaces: Vec<String>,
 }
 
 /// Secret to show once so the user can register it in an authenticator app.
@@ -589,7 +639,7 @@ async fn list_users(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<UserView>>> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     let st = app.state.lock().await;
     Ok(Json(
         st.users
@@ -598,6 +648,8 @@ async fn list_users(
                 username: u.username.clone(),
                 created_at: u.created_at,
                 you: u.username == me,
+                role: u.role,
+                interfaces: u.interfaces.clone(),
             })
             .collect(),
     ))
@@ -607,8 +659,30 @@ async fn list_users(
 struct NewUserReq {
     username: String,
     password: String,
+    /// Default: administrator.
+    #[serde(default)]
+    role: state::Role,
+    /// Interfaces of an operator.
+    #[serde(default)]
+    interfaces: Vec<String>,
     /// TOTP code of the user performing the action.
     code: String,
+}
+
+/// Interfaces kept for a role: an operator needs at least one, an
+/// administrator manages them all.
+fn role_interfaces(st: &State, role: state::Role, list: &[String]) -> ApiResult<Vec<String>> {
+    if role == state::Role::Admin {
+        return Ok(Vec::new());
+    }
+    let list = state::check_assignments(st, list)?;
+    if list.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "an operator needs at least one interface",
+        ));
+    }
+    Ok(list)
 }
 
 async fn create_user(
@@ -617,7 +691,7 @@ async fn create_user(
     headers: HeaderMap,
     Json(req): Json<NewUserReq>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     ensure_writable(&*app.state.lock().await)?;
     let username = req.username.trim().to_string();
     state::validate_peer_name(&username).map_err(|_| {
@@ -633,6 +707,7 @@ async fn create_user(
             format!("user {username:?} already exists"),
         ));
     }
+    role_interfaces(&*app.state.lock().await, req.role, &req.interfaces)?;
     confirm_code(&app, &me, &req.code).await?;
     let password = req.password.clone();
     let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
@@ -643,20 +718,84 @@ async fn create_user(
     if st.user(&username).is_some() {
         return Err(ApiError::new(StatusCode::CONFLICT, "user already exists"));
     }
+    let interfaces = role_interfaces(&st, req.role, &req.interfaces)?;
     let mut new = st.clone();
     new.users.push(state::Admin {
         username: username.clone(),
         password_hash: hash,
         totp_secret: secret.clone(),
         created_at: state::now(),
+        role: req.role,
+        interfaces,
     });
     new.save(&app.state_path)?;
     *st = new;
-    tracing::info!(by = %me, %username, "user created");
+    app.sync_notify.notify_one();
+    tracing::info!(by = %me, %username, role = ?req.role, "user created");
     Ok((
         StatusCode::CREATED,
         Json(totp_enrollment(&username, &secret)),
     ))
+}
+
+#[derive(Deserialize)]
+struct RoleReq {
+    role: state::Role,
+    #[serde(default)]
+    interfaces: Vec<String>,
+    code: String,
+}
+
+/// Change the role of another account, or the interfaces of an operator.
+async fn update_user(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(username): UrlPath<String>,
+    Json(req): Json<RoleReq>,
+) -> ApiResult<Json<UserView>> {
+    let me = guard_admin(&app, &method, &headers).await?;
+    ensure_writable(&*app.state.lock().await)?;
+    if username == me {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "you cannot change your own role",
+        ));
+    }
+    {
+        let st = app.state.lock().await;
+        if st.user(&username).is_none() {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "user not found"));
+        }
+        role_interfaces(&st, req.role, &req.interfaces)?;
+    }
+    confirm_code(&app, &me, &req.code).await?;
+    let mut st = app.state.lock().await;
+    let interfaces = role_interfaces(&st, req.role, &req.interfaces)?;
+    let mut new = st.clone();
+    let u = new
+        .user_mut(&username)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "user not found"))?;
+    u.role = req.role;
+    u.interfaces = interfaces;
+    let view = UserView {
+        username: u.username.clone(),
+        created_at: u.created_at,
+        you: false,
+        role: u.role,
+        interfaces: u.interfaces.clone(),
+    };
+    if new.admin_count() == 0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "cannot remove the last administrator",
+        ));
+    }
+    new.save(&app.state_path)?;
+    *st = new;
+    app.sync_notify.notify_one();
+    tracing::info!(by = %me, %username, role = ?req.role, "user role changed");
+    Ok(Json(view))
 }
 
 #[derive(Deserialize)]
@@ -671,7 +810,7 @@ async fn delete_user(
     UrlPath(username): UrlPath<String>,
     Json(req): Json<CodeReq>,
 ) -> ApiResult<StatusCode> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     ensure_writable(&*app.state.lock().await)?;
     if username == me {
         return Err(ApiError::new(
@@ -681,13 +820,13 @@ async fn delete_user(
     }
     {
         let st = app.state.lock().await;
-        if st.user(&username).is_none() {
+        let Some(u) = st.user(&username) else {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "user not found"));
-        }
-        if st.users.len() <= 1 {
+        };
+        if u.is_admin() && st.admin_count() <= 1 {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "cannot delete the last user",
+                "cannot delete the last administrator",
             ));
         }
     }
@@ -710,7 +849,7 @@ async fn reset_user_totp(
     UrlPath(username): UrlPath<String>,
     Json(req): Json<CodeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     ensure_writable(&*app.state.lock().await)?;
     if username == me {
         return Err(ApiError::new(
@@ -828,7 +967,7 @@ async fn status(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await.clone();
     let first = st.nets.first().ok_or_else(no_interface)?;
     let net = tokio::task::block_in_place(|| system::detect_net(&app.sys, &first.settings));
@@ -847,7 +986,7 @@ async fn status(
     };
     let mut ifaces = Vec::new();
     let (mut total, mut online) = (0, 0);
-    for n in &st.nets {
+    for n in st.nets.iter().filter(|n| c.manages(n.name())) {
         let s = &n.settings;
         let up = tokio::task::block_in_place(|| system::interface_up(&app.sys, &s.interface));
         let views: Vec<PeerView> = n.peers.iter().map(|p| peer_view(p, s, &stats)).collect();
@@ -879,12 +1018,12 @@ async fn status(
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
     // Top-level fields describe the first interface (dashboard summary).
-    let mut out = ifaces[0].clone();
+    let mut out = ifaces.first().cloned().unwrap_or_else(|| json!({}));
     let extra = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "interfaces": ifaces,
         "firewall": report.as_ref().map(|r| format!("{:?}", r.backend).to_lowercase()),
-        "warnings": report.map(|r| r.warnings).unwrap_or_default(),
+        "warnings": if c.admin { report.map(|r| r.warnings).unwrap_or_default() } else { Vec::new() },
         "wan_interface": net.wan_interface,
         "lan_ip": net.lan_ip,
         "lan_ip6": net.lan_ip6,
@@ -927,12 +1066,13 @@ async fn list_peers(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<PeerView>>> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await.clone();
     let stats = tokio::task::block_in_place(|| all_stats(&app, &st));
     Ok(Json(
         st.nets
             .iter()
+            .filter(|n| c.manages(n.name()))
             .flat_map(|n| n.peers.iter().map(|p| peer_view(p, &n.settings, &stats)))
             .collect(),
     ))
@@ -944,15 +1084,43 @@ async fn get_peer(
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult<Json<PeerView>> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await.clone();
-    let (n, p) = st.find_peer(&name).ok_or_else(not_found)?;
+    let (n, p) = visible_peer(&st, &c, &name)?;
     let stats = tokio::task::block_in_place(|| system::peer_stats(&app.sys, n.name()));
     Ok(Json(peer_view(p, &n.settings, &stats)))
 }
 
 fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "client not found")
+}
+
+/// A client of an interface the caller manages; the others look missing.
+fn visible_peer<'a>(
+    st: &'a State,
+    c: &Caller,
+    name: &str,
+) -> ApiResult<(&'a state::Net, &'a Peer)> {
+    st.find_peer(name)
+        .filter(|(n, _)| c.manages(n.name()))
+        .ok_or_else(not_found)
+}
+
+/// Routes to networks behind a client change the routing table of the host:
+/// operators cannot add or change them.
+fn check_operator_input(c: &Caller, current: &[Ipv4Net], input: &PeerInput) -> ApiResult<()> {
+    if c.admin {
+        return Ok(());
+    }
+    if let Some(nets) = &input.routed_networks {
+        if parse_networks(nets)? != current {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "only an administrator can route networks to a client",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Client fields sent by the UI/CLI. `None` = unchanged. For the optional
@@ -1283,11 +1451,9 @@ pub fn new_peer(st: &State, input: &PeerInput) -> Result<Peer> {
     Ok(p)
 }
 
-/// Interface name of the interface holding a client.
-fn peer_iface(st: &State, name: &str) -> ApiResult<String> {
-    st.find_peer(name)
-        .map(|(n, _)| n.name().to_string())
-        .ok_or_else(not_found)
+/// Interface holding a client the caller manages.
+fn peer_iface(st: &State, c: &Caller, name: &str) -> ApiResult<String> {
+    visible_peer(st, c, name).map(|(n, _)| n.name().to_string())
 }
 
 /// A secondary node only takes changes from its primary.
@@ -1338,15 +1504,30 @@ async fn create_peer(
     AxState(app): AxState<Shared>,
     method: Method,
     headers: HeaderMap,
-    Json(input): Json<PeerInput>,
+    Json(mut input): Json<PeerInput>,
 ) -> ApiResult<(StatusCode, Json<PeerView>)> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    let peer = new_peer(&st, &input)?;
+    // Default: the first interface the caller manages.
     let iface = match input.interface.as_deref().filter(|s| !s.is_empty()) {
         Some(i) => i.to_string(),
-        None => st.nets[0].name().to_string(),
+        None => st
+            .nets
+            .iter()
+            .map(|n| n.name())
+            .find(|n| c.manages(n))
+            .ok_or_else(no_interface)?
+            .to_string(),
     };
+    if !c.manages(&iface) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("you do not manage the interface {iface}"),
+        ));
+    }
+    check_operator_input(&c, &[], &input)?;
+    input.interface = Some(iface.clone());
+    let peer = new_peer(&st, &input)?;
     let mut new = st.clone();
     let net = new.net_mut(&iface).ok_or_else(no_interface)?;
     net.peers.push(peer.clone());
@@ -1366,13 +1547,14 @@ async fn update_peer(
     UrlPath(name): UrlPath<String>,
     Json(input): Json<PeerInput>,
 ) -> ApiResult<Json<PeerView>> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    let iface = peer_iface(&st, &name)?;
+    let iface = peer_iface(&st, &c, &name)?;
     let mut p = st
         .find_peer(&name)
         .map(|(_, p)| p.clone())
         .ok_or_else(not_found)?;
+    check_operator_input(&c, &p.routed_networks, &input)?;
     apply_peer_input(&st, &iface, &mut p, &input)?;
     let mut new = st.clone();
     if let Some(slot) = new.find_peer_mut(&name) {
@@ -1392,9 +1574,9 @@ async fn delete_peer(
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult<StatusCode> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    let iface = peer_iface(&st, &name)?;
+    let iface = peer_iface(&st, &c, &name)?;
     let mut new = st.clone();
     if let Some(n) = new.net_mut(&iface) {
         n.peers.retain(|p| p.name != name);
@@ -1410,9 +1592,9 @@ async fn rotate_peer(
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult<Json<PeerView>> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    let iface = peer_iface(&st, &name)?;
+    let iface = peer_iface(&st, &c, &name)?;
     let mut new = st.clone();
     let settings = new
         .net(&iface)
@@ -1436,9 +1618,9 @@ async fn peer_config(
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult<Response> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await;
-    let (n, p) = st.find_peer(&name).ok_or_else(not_found)?;
+    let (n, p) = visible_peer(&st, &c, &name)?;
     let conf = wg::render_client_conf(n, p);
     let disposition = format!("attachment; filename=\"{}.conf\"", p.name);
     Ok((
@@ -1460,9 +1642,9 @@ async fn peer_qr(
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult<Response> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await;
-    let (n, p) = st.find_peer(&name).ok_or_else(not_found)?;
+    let (n, p) = visible_peer(&st, &c, &name)?;
     if !p.has_private_key() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1527,9 +1709,12 @@ async fn get_settings(
     headers: HeaderMap,
     Query(q): Query<IfaceQuery>,
 ) -> ApiResult<Json<state::Settings>> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await;
     let iface = iface_name(&st, &q)?;
+    if !c.manages(&iface) {
+        return Err(forbidden_admin());
+    }
     Ok(Json(
         st.net(&iface)
             .map(|n| n.settings.clone())
@@ -1544,7 +1729,7 @@ async fn put_settings(
     Query(q): Query<IfaceQuery>,
     Json(input): Json<SettingsInput>,
 ) -> ApiResult<Json<state::Settings>> {
-    guard(&app, &method, &headers).await?;
+    guard_admin(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
     let iface = iface_name(&st, &q)?;
     let mut new = st.clone();
@@ -1631,7 +1816,7 @@ async fn rename_interface(
     UrlPath(iface): UrlPath<String>,
     Json(req): Json<RenameIfaceReq>,
 ) -> ApiResult<StatusCode> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     confirm_code(&app, &me, &req.code).await?;
     let name = req.name.trim();
     let mut st = app.state.lock().await;
@@ -1664,6 +1849,7 @@ async fn rename_interface(
     if let Some(n) = new.nets.iter_mut().find(|n| n.name() == iface) {
         n.settings.interface = name.to_string();
     }
+    new.rename_assignments(&iface, name);
     commit(&app, &mut st, new).await?;
     tracing::info!(by = %me, from = %iface, to = %name, "interface renamed");
     Ok(StatusCode::NO_CONTENT)
@@ -1733,12 +1919,13 @@ async fn list_interfaces(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    guard(&app, &method, &headers).await?;
+    let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await;
     let (name, port, cidr) = suggest_interface(&st);
     let list: Vec<serde_json::Value> = st
         .nets
         .iter()
+        .filter(|n| c.manages(n.name()))
         .map(|n| {
             json!({
                 "interface": n.name(),
@@ -1764,7 +1951,7 @@ async fn create_interface(
     headers: HeaderMap,
     Json(req): Json<NewIfaceReq>,
 ) -> ApiResult<StatusCode> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     confirm_code(&app, &me, &req.code).await?;
     let mut st = app.state.lock().await;
     let net = new_interface(
@@ -1787,7 +1974,7 @@ async fn delete_interface(
     UrlPath(iface): UrlPath<String>,
     Json(req): Json<CodeReq>,
 ) -> ApiResult<StatusCode> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     {
         let st = app.state.lock().await;
         let net = st.net(&iface).ok_or_else(|| {
@@ -1817,6 +2004,7 @@ async fn delete_interface(
     let removed = st.net(&iface).cloned().ok_or_else(no_interface)?;
     let mut new = st.clone();
     new.nets.retain(|n| n.name() != iface);
+    new.drop_assignments(&iface);
     commit(&app, &mut st, new).await?;
     if app.apply_enabled {
         tokio::task::block_in_place(|| system::teardown_net(&app.sys, &removed))?;
@@ -1842,7 +2030,7 @@ async fn set_interface_state(
     UrlPath(iface): UrlPath<String>,
     Json(req): Json<IfaceStateReq>,
 ) -> ApiResult<StatusCode> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     if app.state.lock().await.net(&iface).is_none() {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -1875,7 +2063,7 @@ async fn export_interface(
     UrlPath(iface): UrlPath<String>,
     Json(req): Json<ExportReq>,
 ) -> ApiResult<Response> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     transfer::check_passphrase(&req.passphrase)?;
     let net = app.state.lock().await.net(&iface).cloned().ok_or_else(|| {
         ApiError::new(
@@ -2046,7 +2234,7 @@ async fn import_interface(
     headers: HeaderMap,
     Json(req): Json<ImportReq>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     ensure_writable(&*app.state.lock().await)?;
     confirm_code(&app, &me, &req.code).await?;
     let src = tokio::task::block_in_place(|| transfer::import(&req.bundle, &req.passphrase))?;
@@ -2246,7 +2434,7 @@ async fn check_update(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    guard(&app, &method, &headers).await?;
+    guard_admin(&app, &method, &headers).await?;
     let info = refresh_update_info(&app).await;
     Ok(Json(update_json(&app, &info)))
 }
@@ -2256,7 +2444,7 @@ async fn run_update(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    guard(&app, &method, &headers).await?;
+    guard_admin(&app, &method, &headers).await?;
     if app.updating.swap(true, Ordering::SeqCst) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -2388,7 +2576,18 @@ async fn get_metrics(
 // --- High availability -----------------------------------------------------------------------
 
 /// State format understood by this version (refuse replicas from the future).
-const STATE_FORMAT: u32 = 3;
+const STATE_FORMAT: u32 = 4;
+
+/// Format of the replica sent to the secondary: 4 once an operator exists,
+/// so that a secondary older than the roles (which would make operators
+/// administrators) refuses it instead of applying it.
+fn replica_format(st: &State) -> u32 {
+    if st.users.iter().all(|u| u.is_admin()) {
+        3
+    } else {
+        STATE_FORMAT
+    }
+}
 
 /// keepalived for the current cluster settings.
 async fn apply_ha(app: &App, st: &State) {
@@ -2440,7 +2639,7 @@ async fn push_once(app: &App) -> Result<Option<cluster::PushAck>> {
             return Ok(None);
         };
         let replica = cluster::Replica {
-            format: STATE_FORMAT,
+            format: replica_format(&st),
             from_version: update::CURRENT.to_string(),
             epoch: c.epoch,
             nets: st.nets.clone(),
@@ -2741,7 +2940,7 @@ async fn get_cluster(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    guard(&app, &method, &headers).await?;
+    guard_admin(&app, &method, &headers).await?;
     let st = app.state.lock().await.clone();
     let Some(c) = st.cluster else {
         return Ok(Json(json!({
@@ -2788,7 +2987,7 @@ async fn put_cluster(
     headers: HeaderMap,
     Json(req): Json<ClusterReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     confirm_code(&app, &me, &req.code).await?;
     let mut st = app.state.lock().await;
     let mut new = st.clone();
@@ -2878,7 +3077,7 @@ async fn cluster_sync_now(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    guard(&app, &method, &headers).await?;
+    guard_admin(&app, &method, &headers).await?;
     push_once(&app)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
@@ -2918,7 +3117,7 @@ async fn cluster_promote(
     headers: HeaderMap,
     Json(req): Json<CodeReq>,
 ) -> ApiResult<StatusCode> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     confirm_code(&app, &me, &req.code).await?;
     set_role(&app, &me, cluster::Role::Primary).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -2930,7 +3129,7 @@ async fn cluster_demote(
     headers: HeaderMap,
     Json(req): Json<CodeReq>,
 ) -> ApiResult<StatusCode> {
-    let me = guard(&app, &method, &headers).await?;
+    let me = guard_admin(&app, &method, &headers).await?;
     confirm_code(&app, &me, &req.code).await?;
     set_role(&app, &me, cluster::Role::Secondary).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -3141,6 +3340,75 @@ pub fn ensure_self_signed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn operator(interfaces: &[&str]) -> Caller {
+        Caller {
+            username: "op".into(),
+            admin: false,
+            interfaces: interfaces.iter().map(|i| i.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn operators_only_see_their_interfaces() {
+        let mut st = State::new("k".into(), "p".into(), state::Settings::default());
+        let mut wg1 = st.nets[0].clone();
+        wg1.settings.interface = "wg1".into();
+        st.nets.push(wg1);
+        st.nets[0].peers.push(Peer {
+            name: "alice".into(),
+            ..Default::default()
+        });
+        st.nets[1].peers.push(Peer {
+            name: "bob".into(),
+            ..Default::default()
+        });
+        let op = operator(&["wg1"]);
+        assert!(visible_peer(&st, &op, "alice").is_err());
+        assert_eq!(peer_iface(&st, &op, "bob").unwrap(), "wg1");
+        let admin = Caller {
+            admin: true,
+            ..operator(&[])
+        };
+        assert_eq!(peer_iface(&st, &admin, "alice").unwrap(), "wg0");
+    }
+
+    #[test]
+    fn operators_cannot_route_networks() {
+        let op = operator(&["wg0"]);
+        let input = |nets: &[&str]| PeerInput {
+            routed_networks: Some(nets.iter().map(|n| n.to_string()).collect()),
+            ..Default::default()
+        };
+        let current: Vec<Ipv4Net> = vec!["192.168.5.0/24".parse().unwrap()];
+        // Sending back the current networks (edit form) is allowed.
+        assert!(check_operator_input(&op, &current, &input(&["192.168.5.0/24"])).is_ok());
+        assert!(check_operator_input(&op, &[], &input(&[])).is_ok());
+        assert!(check_operator_input(&op, &[], &PeerInput::default()).is_ok());
+        let err = check_operator_input(&op, &current, &input(&["192.168.60.0/24"])).unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        let admin = Caller {
+            admin: true,
+            ..operator(&[])
+        };
+        assert!(check_operator_input(&admin, &[], &input(&["192.168.60.0/24"])).is_ok());
+    }
+
+    #[test]
+    fn replicas_with_operators_need_a_recent_secondary() {
+        let mut st = State::new("k".into(), "p".into(), state::Settings::default());
+        st.users.push(state::Admin {
+            username: "a".into(),
+            password_hash: String::new(),
+            totp_secret: String::new(),
+            created_at: 0,
+            role: state::Role::Admin,
+            interfaces: Vec::new(),
+        });
+        assert_eq!(replica_format(&st), 3);
+        st.users[0].role = state::Role::Operator;
+        assert_eq!(replica_format(&st), STATE_FORMAT);
+    }
 
     #[test]
     fn networks_are_parsed_normalized_and_deduped() {

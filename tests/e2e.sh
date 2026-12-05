@@ -371,6 +371,57 @@ echo "LAN host saw through the imported wg1: ${src:-nothing}"
 code=$(import_wg1 "e2e export passphrase")
 [ "$code" = 400 ] || fail "same interface imported twice ($code)"
 
+step "Operator: manages the clients of wg1 only"
+totp() { oathtool --totp -b "$SECRET"; }
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' \
+  -d "{\"username\":\"carol\",\"password\":\"carol-password-1234\",\"role\":\"operator\",\"interfaces\":[],\"code\":\"$(totp)\"}" "$API/api/users")
+[ "$code" = 400 ] || fail "operator without interface accepted ($code)"
+"${C[@]}" -f -d "{\"username\":\"carol\",\"password\":\"carol-password-1234\",\"role\":\"operator\",\"interfaces\":[\"wg1\"],\"code\":\"$(totp)\"}" \
+  "$API/api/users" >"$WORK/carol.json" || fail "operator creation failed"
+CAROL_SECRET="$(sed -n 's/.*"totp_secret":"\([A-Z0-9]*\)".*/\1/p' "$WORK/carol.json")"
+O=(curl -sk -b "$WORK/caroljar" -c "$WORK/caroljar" -H 'X-Cursus: 1' -H 'Content-Type: application/json')
+"${O[@]}" -f -d "{\"username\":\"carol\",\"password\":\"carol-password-1234\",\"code\":\"$(oathtool --totp -b "$CAROL_SECRET")\"}" \
+  "$API/api/login" >/dev/null || fail "operator cannot log in"
+"${O[@]}" -f "$API/api/me" | grep -q '"role":"operator"' || fail "operator role not reported"
+peers="$("${O[@]}" -f "$API/api/peers")"
+grep -q '"name":"bob-lab"' <<<"$peers" || fail "operator does not see the clients of wg1"
+if grep -q '"name":"alice"' <<<"$peers"; then fail "operator sees a client of wg0"; fi
+"${O[@]}" -f "$API/api/interfaces" | grep -q '"interface":"wg0"' && fail "operator sees wg0 in the interface list"
+"${O[@]}" -f "$API/api/status" | grep -q '"interface":"wg0"' && fail "operator sees wg0 on the dashboard"
+expect() { # expect CODE METHOD PATH [BODY]
+  local got
+  got=$("${O[@]}" -o /dev/null -w '%{http_code}' -X "$2" ${4:+-d "$4"} "$API$3")
+  [ "$got" = "$1" ] || fail "operator: $2 $3 returned $got, expected $1"
+}
+expect 404 GET /api/peers/alice/config
+expect 404 PATCH /api/peers/alice '{"enabled":false}'
+expect 404 DELETE /api/peers/alice
+expect 403 POST /api/peers '{"name":"carol-x","interface":"wg0","mode":"full"}'
+expect 403 POST /api/peers '{"name":"carol-x","mode":"full","routed_networks":["192.168.100.0/24"]}'
+expect 403 GET /api/users
+expect 403 GET "/api/settings?interface=wg0"
+expect 403 PUT "/api/settings?interface=wg1" '{"nat":true}'
+expect 403 POST /api/interfaces "{\"name\":\"wg7\",\"listen_port\":51827,\"code\":\"$(totp)\"}"
+expect 403 POST /api/interfaces/wg1/state "{\"enabled\":false,\"code\":\"$(totp)\"}"
+expect 403 GET /api/cluster
+expect 403 POST /api/update
+"${O[@]}" -f "$API/api/settings?interface=wg1" >/dev/null || fail "operator cannot read the client defaults of wg1"
+"${O[@]}" -f -d '{"name":"carol-phone","mode":"full"}' "$API/api/peers" >"$WORK/carol-phone.json" \
+  || fail "operator cannot create a client"
+grep -q '"interface":"wg1"' "$WORK/carol-phone.json" || fail "operator client not on wg1: $(cat "$WORK/carol-phone.json")"
+"${O[@]}" -f "$API/api/peers/carol-phone/config" | grep -q "Endpoint = 172.30.0.1:51821" || fail "operator cannot download the config"
+"${O[@]}" -f -X PATCH -d '{"description":"carol"}' "$API/api/peers/carol-phone" >/dev/null || fail "operator cannot edit a client"
+"${O[@]}" -f -X DELETE "$API/api/peers/carol-phone" -o /dev/null || fail "operator cannot revoke a client"
+wg show wg0 peers | grep -qF "$PUB" || fail "alice lost while the operator worked"
+# Roles: an admin cannot change their own, a promotion applies right away.
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PATCH -d "{\"role\":\"operator\",\"interfaces\":[\"wg0\"],\"code\":\"$(totp)\"}" "$API/api/users/admin")
+[ "$code" = 400 ] || fail "admin changed their own role ($code)"
+"${C[@]}" -f -o /dev/null -X PATCH -d "{\"role\":\"admin\",\"code\":\"$(totp)\"}" "$API/api/users/carol" || fail "promotion refused"
+"${O[@]}" -f "$API/api/users" >/dev/null || fail "promoted operator still limited"
+"${C[@]}" -f -o /dev/null -X PATCH -d "{\"role\":\"operator\",\"interfaces\":[\"wg1\"],\"code\":\"$(totp)\"}" "$API/api/users/carol" \
+  || fail "demotion refused"
+expect 403 GET /api/users
+
 step "Rename an interface: wg1 becomes wglab, its client keeps working"
 code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PATCH -d '{"name":"wglab","code":"000000"}' "$API/api/interfaces/wg1")
 [ "$code" = 403 ] || fail "rename without the right 2FA code ($code)"
@@ -393,9 +444,12 @@ done
 echo "LAN host saw through wglab: ${src:-nothing}"
 [ "$src" = "10.1.0.2" ] || fail "client broken by the rename: expected 10.1.0.2, got '$src'"
 "${C[@]}" "$API/api/peers" | grep -q '"interface":"wglab"' || fail "API still lists the client under wg1"
+"${O[@]}" -f "$API/api/peers" | grep -q '"name":"bob-lab"' || fail "the operator lost wg1 when it was renamed"
 "${C[@]}" -f -X DELETE "$API/api/peers/bob-lab" -o /dev/null
 code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wglab")
 [ "$code" = 204 ] || fail "imported interface not deleted ($code)"
+[ "$("${O[@]}" -f "$API/api/peers")" = "[]" ] || fail "the operator still sees clients of a deleted interface"
+"${O[@]}" -f "$API/api/status" >/dev/null || fail "dashboard of an operator without interface fails"
 ip -n client link del wgc2
 ip -n client rule del from 10.1.0.2 table 101
 [ "$(seen_by_lan)" = "10.0.0.2" ] || fail "wg0 broken after the import test"

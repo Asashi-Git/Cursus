@@ -72,7 +72,7 @@ enum Cmd {
     /// Manage WireGuard interfaces (wg0, wg1...)
     #[command(subcommand)]
     Interface(IfaceCmd),
-    /// Manage web interface users (all users have full rights)
+    /// Manage web interface users (administrators and operators)
     #[command(subcommand)]
     User(UserCmd),
 }
@@ -161,6 +161,10 @@ enum UserCmd {
         username: String,
         #[arg(long)]
         password_stdin: bool,
+        /// Make an operator of these interfaces (repeat or comma-separate);
+        /// without it the user is an administrator
+        #[arg(long = "operator", value_delimiter = ',', value_name = "IFACE")]
+        operator: Vec<String>,
     },
     /// Delete a user
     Remove { username: String },
@@ -321,9 +325,15 @@ fn run(cli: Cli) -> Result<()> {
             let username = username
                 .or_else(|| st.users.first().map(|u| u.username.clone()))
                 .unwrap_or_else(|| "admin".into());
-            let fresh = create_admin(&username, password_stdin)?;
+            let mut fresh = create_admin(&username, password_stdin)?;
             match st.user_mut(&username) {
-                Some(u) => *u = fresh,
+                Some(u) => {
+                    // New password and TOTP secret; the role stays.
+                    fresh.role = u.role;
+                    fresh.interfaces = std::mem::take(&mut u.interfaces);
+                    fresh.created_at = u.created_at;
+                    *u = fresh;
+                }
                 None => st.users.push(fresh),
             }
             st.save(&cli.state)?;
@@ -339,27 +349,38 @@ fn user(path: &Path, cmd: UserCmd) -> Result<()> {
     match cmd {
         UserCmd::List => {
             for u in &st.users {
-                println!("{}", u.username);
+                if u.is_admin() {
+                    println!("{}\tadmin", u.username);
+                } else {
+                    println!("{}\toperator\t{}", u.username, u.interfaces.join(","));
+                }
             }
         }
         UserCmd::Add {
             username,
             password_stdin,
+            operator,
         } => {
             state::validate_peer_name(&username).context("invalid username")?;
             if st.user(&username).is_some() {
                 bail!("user {username} already exists");
             }
-            st.users.push(create_admin(&username, password_stdin)?);
+            let interfaces = state::check_assignments(&st, &operator)?;
+            let mut user = create_admin(&username, password_stdin)?;
+            if !operator.is_empty() {
+                user.role = state::Role::Operator;
+                user.interfaces = interfaces;
+            }
+            st.users.push(user);
             st.save(path)?;
             println!("user {username} created; restart the service to load it");
         }
         UserCmd::Remove { username } => {
-            if st.user(&username).is_none() {
+            let Some(u) = st.user(&username) else {
                 bail!("user {username} not found");
-            }
-            if st.users.len() == 1 {
-                bail!("cannot remove the last user");
+            };
+            if u.is_admin() && st.admin_count() == 1 {
+                bail!("cannot remove the last administrator");
             }
             st.users.retain(|u| u.username != username);
             st.save(path)?;
@@ -472,6 +493,8 @@ fn create_admin(username: &str, password_stdin: bool) -> Result<Admin> {
         password_hash: auth::hash_password(&password)?,
         totp_secret: secret,
         created_at: state::now(),
+        role: state::Role::Admin,
+        interfaces: Vec::new(),
     })
 }
 

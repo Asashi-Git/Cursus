@@ -93,6 +93,7 @@ async function showApp(username) {
   $("#whoami").textContent = username;
   $("#whoami-2").textContent = username;
   $("#user-initials").textContent = username.replace(/[^A-Za-z0-9]/g, "").slice(0, 2) || "?";
+  setMe(await api("GET", "/api/me"));
   await loadSettings();
   route();
   clearInterval(ui.timer);
@@ -184,9 +185,22 @@ async function logout() {
 // --- Routing -------------------------------------------------------------------
 
 const VIEWS = ["dashboard", "clients", "interfaces", "settings", "ha", "users", "account"];
+const ADMIN_VIEWS = ["interfaces", "settings", "ha", "users"];
+
+const isAdmin = () => ui.me?.role === "admin";
+
+/** Role of the signed-in account: operators only see their clients. */
+function setMe(me) {
+  const roleChanged = ui.me && (ui.me.role !== me.role || ui.me.interfaces.join() !== me.interfaces.join());
+  ui.me = me;
+  document.body.classList.toggle("operator", !isAdmin());
+  $("#whoami-role").textContent = isAdmin() ? t("Administrator") : t("Operator");
+  if (roleChanged) loadSettings().then(route);
+}
 
 function route() {
-  const view = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "dashboard";
+  let view = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "dashboard";
+  if (!isAdmin() && ADMIN_VIEWS.includes(view)) view = "dashboard";
   VIEWS.forEach((v) => $(`#view-${v}`).classList.toggle("hidden", v !== view));
   $$(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
   const link = $(`.sidebar nav a[data-view="${view}"]`);
@@ -203,15 +217,22 @@ function route() {
 async function loadUsers() {
   try {
     const users = await api("GET", "/api/users");
+    ui.users = users;
     $("#users-body").innerHTML = users
       .map((u) => {
         const n = esc(u.username);
         const actions = u.you
           ? `<span class="muted">${esc(t("Change your password in “Account”"))}</span>`
-          : `<button class="btn btn-ghost btn-sm" data-action="reset-user-totp" data-name="${n}">${esc(t("Reset 2FA"))}</button>
+          : `<button class="btn btn-ghost btn-sm" data-action="edit-role" data-name="${n}">${esc(t("Role"))}</button>
+             <button class="btn btn-ghost btn-sm" data-action="reset-user-totp" data-name="${n}">${esc(t("Reset 2FA"))}</button>
              <button class="btn btn-danger btn-sm" data-action="delete-user" data-name="${n}">${esc(t("Delete"))}</button>`;
+        const role = u.role === "admin"
+          ? `<span class="badge role-admin">${esc(t("Administrator"))}</span>`
+          : `<span class="badge role-operator">${esc(t("Operator"))}</span>
+             ${u.interfaces.map((i) => `<span class="iface-tag">${esc(i)}</span>`).join(" ") || `<span class="muted">${esc(t("no interface"))}</span>`}`;
         return `<tr>
           <td><div class="client-name"><span class="dot on"></span>${n}${u.you ? ` <span class="badge full">${esc(t("you"))}</span>` : ""}</div></td>
+          <td>${role}</td>
           <td>${u.created_at ? ago(u.created_at) : "–"}</td>
           <td class="right">${actions}</td></tr>`;
       })
@@ -220,6 +241,53 @@ async function loadUsers() {
     if (err.status !== 401) toast(err.message, true);
   }
 }
+
+/** Role select and interface checkboxes of the user and role forms. */
+function fillRoleFields(f, role, interfaces) {
+  f.role.value = role;
+  $(".iface-checks", f).innerHTML = ui.ifaces
+    .map((i) => `<label class="check"><input type="checkbox" name="iface" value="${esc(i.interface)}"${interfaces.includes(i.interface) ? " checked" : ""}> ${esc(i.interface)}</label>`)
+    .join("");
+  const sync = () => $(".role-ifaces", f).classList.toggle("hidden", f.role.value !== "operator");
+  f.role.onchange = sync;
+  sync();
+}
+
+const roleBody = (f) => ({
+  role: f.role.value,
+  interfaces: f.role.value === "operator" ? $$("input[name=iface]:checked", f).map((c) => c.value) : [],
+});
+
+function openRoleDialog(name) {
+  const u = (ui.users || []).find((x) => x.username === name);
+  if (!u) return;
+  const f = $("#role-form");
+  f.reset();
+  $("#role-user").textContent = name;
+  $("#role-error").textContent = "";
+  fillRoleFields(f, u.role, u.interfaces);
+  $("#role-dialog").showModal();
+  f.role.focus();
+}
+
+$("#role-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const name = $("#role-user").textContent;
+  $("#role-error").textContent = "";
+  setBusy(f, true);
+  try {
+    await api("PATCH", `/api/users/${encodeURIComponent(name)}`, { ...roleBody(f), code: f.code.value.trim() });
+    $("#role-dialog").close();
+    toast(t("Role of {name} saved", { name }));
+    loadUsers();
+  } catch (err) {
+    $("#role-error").textContent = err.message;
+    f.code.value = "";
+  } finally {
+    setBusy(f, false);
+  }
+});
 
 function showEnrollment(e, title) {
   $("#enroll-title").textContent = title;
@@ -234,6 +302,7 @@ function openUserDialog() {
   const f = $("#user-form");
   f.reset();
   $("#user-error").textContent = "";
+  fillRoleFields(f, "admin", []);
   $("#user-dialog").showModal();
   f.username.focus();
 }
@@ -251,6 +320,7 @@ $("#user-form").addEventListener("submit", async (e) => {
     const enrollment = await api("POST", "/api/users", {
       username: f.username.value.trim(),
       password: f.password.value,
+      ...roleBody(f),
       code: f.code.value.trim(),
     });
     $("#user-dialog").close();
@@ -313,9 +383,10 @@ window.addEventListener("hashchange", route);
 async function refresh() {
   if ($("#app").classList.contains("hidden")) return;
   try {
-    const [status, peers, update] = await Promise.all([
-      api("GET", "/api/status"), api("GET", "/api/peers"), api("GET", "/api/update"),
+    const [status, peers, update, me] = await Promise.all([
+      api("GET", "/api/status"), api("GET", "/api/peers"), api("GET", "/api/update"), api("GET", "/api/me"),
     ]);
+    setMe(me);
     ui.status = status;
     ui.peers = peers;
     ui.update = update;
@@ -1621,6 +1692,7 @@ document.addEventListener("click", (e) => {
     case "new-user": openUserDialog(); break;
     case "new-interface": openIfaceDialog(); break;
     case "delete-interface": deleteIface(name); break;
+    case "edit-role": openRoleDialog(name); break;
     case "delete-user":
     case "reset-user-totp": userAction(action, name); break;
     case "edit-client": openClientDialog(ui.peers.find((p) => p.name === name)); break;

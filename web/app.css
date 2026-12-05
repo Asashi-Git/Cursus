@@ -467,3 +467,11 @@ details.advanced[open] summary { margin-bottom: 4px; }
 /* Interfaces table: keep each row on one line, shorten the key */
 #ifaces-body td { white-space: nowrap; }
 #ifaces-body .truncate { max-width: 180px; }
+
+/* Roles: operators do not see administrator pages and controls */
+body.operator .admin-only { display: none !important; }
+.role-ifaces { border: 0; padding: 0; margin: 0; }
+.role-ifaces legend { color: var(--muted); font-size: 13px; font-weight: 500; padding: 0; margin-bottom: 8px; }
+.iface-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.badge.role-admin { color: var(--text); }
+.badge.role-operator { color: var(--text-2); }

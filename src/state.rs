@@ -144,7 +144,18 @@ impl Settings {
     }
 }
 
-/// A web interface account. Every account has full administrator rights.
+/// What a web interface account may do.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Everything, including users, interfaces, settings and updates.
+    #[default]
+    Admin,
+    /// Only the clients of the interfaces listed in `interfaces`.
+    Operator,
+}
+
+/// A web interface account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Admin {
     pub username: String,
@@ -153,6 +164,18 @@ pub struct Admin {
     pub totp_secret: String,
     #[serde(default)]
     pub created_at: u64,
+    /// Accounts of Cursus <= 0.15 have no role: they are administrators.
+    #[serde(default)]
+    pub role: Role,
+    /// Interfaces an operator manages (unused for administrators).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<String>,
+}
+
+impl Admin {
+    pub fn is_admin(&self) -> bool {
+        self.role == Role::Admin
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -419,6 +442,20 @@ impl Net {
     }
 }
 
+/// Interfaces given to an operator: they must exist; duplicates are dropped.
+pub fn check_assignments(st: &State, list: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for i in list.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+        if st.net(i).is_none() {
+            bail!("unknown interface {i:?}");
+        }
+        if !out.iter().any(|o| o == i) {
+            out.push(i.to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// Interface names: a letter then letters/digits, 12 characters max (they
 /// also name firewall chains and nftables tables).
 pub fn validate_iface_name(name: &str) -> Result<()> {
@@ -505,6 +542,28 @@ impl State {
 
     pub fn user_mut(&mut self, username: &str) -> Option<&mut Admin> {
         self.users.iter_mut().find(|u| u.username == username)
+    }
+
+    pub fn admin_count(&self) -> usize {
+        self.users.iter().filter(|u| u.is_admin()).count()
+    }
+
+    /// Follow an interface rename in the operators' assignments.
+    pub fn rename_assignments(&mut self, from: &str, to: &str) {
+        for u in &mut self.users {
+            for i in &mut u.interfaces {
+                if i == from {
+                    *i = to.to_string();
+                }
+            }
+        }
+    }
+
+    /// Drop a deleted interface from the operators' assignments.
+    pub fn drop_assignments(&mut self, iface: &str) {
+        for u in &mut self.users {
+            u.interfaces.retain(|i| i != iface);
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -631,6 +690,44 @@ mod tests {
         assert!(!allowed.contains("192.168.0.0/16"));
         assert!(allowed.contains("8.0.0.0/7"));
         assert!(allowed.ends_with("::/0"));
+    }
+
+    #[test]
+    fn accounts_without_role_are_administrators() {
+        let u: Admin = serde_json::from_str(
+            r#"{"username":"a","password_hash":"h","totp_secret":"s","created_at":1}"#,
+        )
+        .unwrap();
+        assert!(u.is_admin() && u.interfaces.is_empty());
+        let json = serde_json::to_value(&u).unwrap();
+        assert_eq!(json["role"], "admin");
+        assert!(json.get("interfaces").is_none());
+    }
+
+    #[test]
+    fn operator_assignments_follow_interfaces() {
+        let mut st = State::new("k".into(), "p".into(), Settings::default());
+        let mut wg1 = st.nets[0].clone();
+        wg1.settings.interface = "wg1".into();
+        st.nets.push(wg1);
+        assert_eq!(
+            check_assignments(&st, &["wg1".into(), " wg1 ".into(), String::new()]).unwrap(),
+            ["wg1"]
+        );
+        assert!(check_assignments(&st, &["wg9".into()]).is_err());
+        st.users.push(Admin {
+            username: "op".into(),
+            password_hash: String::new(),
+            totp_secret: String::new(),
+            created_at: 0,
+            role: Role::Operator,
+            interfaces: vec!["wg0".into(), "wg1".into()],
+        });
+        assert_eq!(st.admin_count(), 0);
+        st.rename_assignments("wg1", "office");
+        assert_eq!(st.users[0].interfaces, ["wg0", "office"]);
+        st.drop_assignments("wg0");
+        assert_eq!(st.users[0].interfaces, ["office"]);
     }
 
     #[test]

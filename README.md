@@ -42,7 +42,13 @@ Web interface
 - English or French, light or dark theme.
 - The dashboard shows the host name of the server answering and, in high availability, its role
   and whether it holds the virtual IP.
-- Several user accounts with the same rights, each with its own password and TOTP secret.
+- Several user accounts, each with its own password and TOTP secret. An administrator can do
+  everything; an operator only sees and manages the clients of the interfaces given to it (create,
+  edit, download the configuration, revoke). Networks behind a client (site to site) change the
+  routes of the server and stay reserved to administrators. Administrators change roles from the
+  Users page. In high availability, update the secondary to 0.16 or later before creating an
+  operator: an older secondary refuses the configuration rather than treat operators as
+  administrators.
 - Sign-in in two steps (password, then code). The code can be skipped on a trusted device for
   1, 3, 6 or 24 hours; changing the password or the 2FA revokes trusted devices.
 - Argon2id password hashes, TOTP replay protection, lockout after 5 failures, short sessions,
@@ -163,7 +169,7 @@ secondary.
 | `cursus doctor` | Check that the host can run Cursus |
 | `cursus install-deps` | Install the missing packages (WireGuard tools, firewall, keepalived) |
 | `cursus peer list/add/show/remove` | Manage clients without the web interface |
-| `cursus user list/add/remove` | Manage web interface accounts |
+| `cursus user list/add/remove` | Manage web interface accounts (`add --operator wg0,wg1` for an operator) |
 | `cursus interface list/add/remove/stop/start` | Manage WireGuard interfaces (wg0, wg1...) |
 | `cursus cluster status/check` | High availability status; `check` is the keepalived health check |
 | `cursus update` | Install the latest release |
