@@ -958,13 +958,22 @@ pub fn ensure_dependencies(sys: &Sys) -> Result<Vec<String>> {
     }
     // Some distributions start keepalived on install; without a configuration
     // it only fails. It is started once high availability is enabled.
+    // The sample configuration some packages ship counts as none.
     if pkgs.contains(&"keepalived")
-        && !Path::new(crate::cluster::KEEPALIVED_CONF).exists()
+        && std::fs::read_to_string(crate::cluster::KEEPALIVED_CONF)
+            .map_or(true, |c| is_stock_keepalived_conf(&c))
         && has_cmd("systemctl")
     {
         let _ = sys.run("systemctl", &["disable", "--now", "keepalived"], None);
     }
     Ok(pkgs.iter().map(|s| s.to_string()).collect())
+}
+
+/// The example configuration of the keepalived project, installed as
+/// `/etc/keepalived/keepalived.conf` by several distributions.
+fn is_stock_keepalived_conf(conf: &str) -> bool {
+    !conf.starts_with(crate::cluster::MANAGED_MARK)
+        && (conf.contains("router_id LVS_DEVEL") || conf.contains("acassen@firewall.loc"))
 }
 
 fn service_action(sys: &Sys, action: &str, name: &str) -> Result<String> {
@@ -1013,10 +1022,25 @@ pub fn apply_vrrp(
         return warnings;
     };
     if !ours {
-        warnings.push(format!(
-            "{conf_path} is not managed by Cursus: virtual IP left untouched"
-        ));
-        return warnings;
+        // The sample shipped by the keepalived package (Fedora, Rocky, Arch,
+        // Alpine...) is set aside; a configuration written by hand is kept.
+        let stock = existing.as_deref().is_some_and(is_stock_keepalived_conf);
+        let backup = format!("{conf_path}.dist");
+        let moved = stock
+            && run_unconfined(
+                sys,
+                &["mv".into(), "-f".into(), conf_path.into(), backup.clone()],
+                None,
+            )
+            .is_ok();
+        if !moved {
+            warnings.push(format!(
+                "{conf_path} is not managed by Cursus: virtual IP left untouched \
+                 (move this file away to let Cursus manage keepalived)"
+            ));
+            return warnings;
+        }
+        tracing::info!("sample {conf_path} of the keepalived package moved to {backup}");
     }
     if !has_cmd("keepalived") {
         // Install it on the fly (existing servers set up before it was a default).
@@ -1225,6 +1249,16 @@ pub fn route_hint(s: &Settings, lan_ip: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keepalived_package_sample_is_recognized() {
+        let sample = "! Configuration File for keepalived\n\nglobal_defs {\n   notification_email {\n     acassen@firewall.loc\n   }\n   router_id LVS_DEVEL\n}\n";
+        assert!(is_stock_keepalived_conf(sample));
+        let own = "global_defs {\n   router_id lb1\n}\nvrrp_instance VI_1 {\n    virtual_router_id 51\n}\n";
+        assert!(!is_stock_keepalived_conf(own));
+        let ours = crate::cluster::MANAGED_MARK.to_string() + ": ...\nrouter_id LVS_DEVEL\n";
+        assert!(!is_stock_keepalived_conf(&ours));
+    }
 
     #[test]
     fn routed_mode_never_masquerades() {
