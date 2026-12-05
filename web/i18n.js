@@ -183,7 +183,7 @@ const FR = {
   "Preshared key (recommended)": "Clé pré-partagée (recommandé)",
   "Client enabled": "Client actif",
   "Advanced WireGuard options": "Options avancées WireGuard",
-  "Marc's phone": "Téléphone de Marc",
+  "Asashi's phone": "Téléphone d'Asashi",
   "Fixed VPN IP (empty = automatic)": "IP fixe dans le VPN (vide = automatique)",
   "Expires on (empty = never)": "Expire le (vide = jamais)",
   "Networks behind this client (site to site)": "Réseaux derrière ce client (site à site)",

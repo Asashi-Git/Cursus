@@ -673,7 +673,7 @@ mod tests {
 
     #[test]
     fn peer_names_are_validated() {
-        assert!(validate_peer_name("marc-01_pc").is_ok());
+        assert!(validate_peer_name("asashi-01_pc").is_ok());
         for bad in ["", "../etc", "a b", "é", &"x".repeat(33)] {
             assert!(
                 validate_peer_name(bad).is_err(),
@@ -742,7 +742,7 @@ mod tests {
             "server_public_key": "PUB",
             "settings": Settings::default(),
             "users": [],
-            "peers": [peer("marc", "10.0.0.2")],
+            "peers": [peer("asashi", "10.0.0.2")],
         });
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(st.nets.len(), 1);
         assert_eq!(st.nets[0].name(), "wg0");
         assert_eq!(st.nets[0].server_public_key, "PUB");
-        assert_eq!(st.find_peer("marc").unwrap().0.name(), "wg0");
+        assert_eq!(st.find_peer("asashi").unwrap().0.name(), "wg0");
         st.save(&path).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("\"server_public_key\": \"PUB\",\n  \"settings\""));

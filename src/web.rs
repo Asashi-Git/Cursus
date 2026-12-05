@@ -3132,7 +3132,7 @@ mod tests {
                 mtu: Some("1380".into()),
                 endpoint: Some("192.168.60.121".into()),
                 expires_at: Some("4102444800".into()),
-                description: Some("Marc's\nphone".into()),
+                description: Some("Asashi's\nphone".into()),
                 ..named("phone")
             },
         )
@@ -3141,7 +3141,7 @@ mod tests {
         assert_eq!(p.public_key, device.public);
         assert!(!p.has_private_key());
         assert_eq!((p.keepalive, p.mtu), (Some(0), Some(1380)));
-        assert_eq!(p.description, "Marc'sphone");
+        assert_eq!(p.description, "Asashi'sphone");
         s.nets[0].peers.push(p);
 
         fn bad_on(s: &State, input: PeerInput) -> bool {
@@ -3230,7 +3230,7 @@ mod tests {
         let mut input = PeerInput {
             mode: Some(TunnelMode::Split),
             split_networks: Some(vec![]),
-            ..named("marc")
+            ..named("asashi")
         };
         assert!(new_peer(&st, &input).is_err(), "split without networks");
         input.split_networks = Some(vec!["192.168.40.0/24".into()]);

@@ -205,7 +205,7 @@ mod tests {
         st.settings.endpoint = "vpn.example.org".into();
         let c = generate_keypair();
         st.peers.push(Peer {
-            name: "marc".into(),
+            name: "asashi".into(),
             ip: "10.0.0.2".parse().unwrap(),
             private_key: c.private,
             public_key: c.public,
