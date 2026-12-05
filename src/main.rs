@@ -1,6 +1,7 @@
 //! Cursus: WireGuard server manager with a 2FA-protected web interface.
 
 mod auth;
+mod metrics;
 mod state;
 mod system;
 mod update;
@@ -29,6 +30,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once at startup
 enum Cmd {
     /// Create the server keys, settings and the admin account (password + TOTP)
     Init(InitArgs),
@@ -96,6 +98,12 @@ struct PeerExtra {
     /// Endpoint host for this client only
     #[arg(long)]
     endpoint: Option<String>,
+    /// Client routing table (wg-quick Table: off, auto, number, name)
+    #[arg(long)]
+    table: Option<String>,
+    /// Keepalive sent by the server to this client (seconds)
+    #[arg(long)]
+    server_keepalive: Option<String>,
     /// Unix time after which the client is disabled
     #[arg(long)]
     expires_at: Option<String>,
@@ -523,6 +531,9 @@ fn peer(path: &Path, cmd: PeerCmd) -> Result<()> {
                 mtu: extra.mtu,
                 endpoint: extra.endpoint,
                 expires_at: extra.expires_at,
+                table: extra.table,
+                server_keepalive: extra.server_keepalive,
+                ..Default::default()
             };
             let p = web::new_peer(&st, &input)?;
             st.peers.push(p.clone());

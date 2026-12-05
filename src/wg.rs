@@ -54,6 +54,9 @@ pub fn render_server_conf(st: &State) -> String {
     let _ = writeln!(out, "[Interface]");
     let _ = writeln!(out, "PrivateKey = {}", st.server_private_key);
     let _ = writeln!(out, "ListenPort = {}", st.settings.listen_port);
+    if let Some(mark) = st.settings.fwmark.filter(|m| *m > 0) {
+        let _ = writeln!(out, "FwMark = {mark}");
+    }
     let now = crate::state::now();
     for p in st.peers.iter().filter(|p| p.active(now)) {
         let _ = writeln!(out, "\n# {}", p.name);
@@ -68,6 +71,9 @@ pub fn render_server_conf(st: &State) -> String {
         }
         allowed.extend(p.routed_networks.iter().map(|n| n.trunc().to_string()));
         let _ = writeln!(out, "AllowedIPs = {}", allowed.join(", "));
+        if let Some(k) = p.server_keepalive.filter(|k| *k > 0) {
+            let _ = writeln!(out, "PersistentKeepalive = {k}");
+        }
     }
     out
 }
@@ -103,6 +109,25 @@ pub fn render_client_conf(st: &State, p: &Peer) -> String {
     let mtu = p.mtu.unwrap_or(s.mtu);
     if mtu > 0 {
         let _ = writeln!(out, "MTU = {mtu}");
+    }
+    if let Some(port) = p.listen_port {
+        let _ = writeln!(out, "ListenPort = {port}");
+    }
+    if let Some(table) = &p.table {
+        let _ = writeln!(out, "Table = {table}");
+    }
+    if let Some(mark) = &p.fwmark {
+        let _ = writeln!(out, "FwMark = {mark}");
+    }
+    for (key, script) in [
+        ("PreUp", &p.pre_up),
+        ("PostUp", &p.post_up),
+        ("PreDown", &p.pre_down),
+        ("PostDown", &p.post_down),
+    ] {
+        if !script.trim().is_empty() {
+            let _ = writeln!(out, "{key} = {}", script.trim());
+        }
     }
     let _ = writeln!(out, "\n[Peer]");
     let _ = writeln!(out, "PublicKey = {}", st.server_public_key);

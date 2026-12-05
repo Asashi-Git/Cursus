@@ -57,6 +57,9 @@ pub struct Settings {
     /// Internet from a ULA prefix. Off = routed IPv6.
     #[serde(default = "yes")]
     pub nat6: bool,
+    /// Firewall mark of the server interface (FwMark).
+    #[serde(default)]
+    pub fwmark: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -100,6 +103,7 @@ impl Default for Settings {
             ipv6: false,
             vpn_cidr6: random_ula(),
             nat6: true,
+            fwmark: None,
         }
     }
 }
@@ -198,6 +202,27 @@ pub struct Peer {
     /// Unix time after which the client is disabled.
     #[serde(default)]
     pub expires_at: Option<u64>,
+    // --- wg-quick options applied on the client device ---
+    /// Fixed UDP port of the client (ListenPort).
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    /// Routing table: "off", "auto", a number or a name (Table).
+    #[serde(default)]
+    pub table: Option<String>,
+    /// Firewall mark of the client (FwMark).
+    #[serde(default)]
+    pub fwmark: Option<String>,
+    #[serde(default)]
+    pub pre_up: String,
+    #[serde(default)]
+    pub post_up: String,
+    #[serde(default)]
+    pub pre_down: String,
+    #[serde(default)]
+    pub post_down: String,
+    /// Keepalive sent by the server to this client (keeps a remote NAT open).
+    #[serde(default)]
+    pub server_keepalive: Option<u16>,
 }
 
 /// RFC 1918 networks, excluded from a full tunnel with `exclude_private`.
@@ -224,6 +249,14 @@ impl Default for Peer {
             mtu: None,
             endpoint: None,
             expires_at: None,
+            listen_port: None,
+            table: None,
+            fwmark: None,
+            pre_up: String::new(),
+            post_up: String::new(),
+            pre_down: String::new(),
+            post_down: String::new(),
+            server_keepalive: None,
         }
     }
 }

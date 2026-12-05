@@ -79,6 +79,40 @@
           <div class="card stat"><span class="stat-label">Point d'accès</span><strong id="st-endpoint" class="mono">–</strong></div>
         </div>
         <div id="st-warnings"></div>
+        <section class="metrics" aria-labelledby="metrics-title">
+          <div class="metrics-head">
+            <h3 id="metrics-title">Activité du serveur</h3>
+            <div class="range-picker" role="radiogroup" aria-label="Période affichée">
+              <button type="button" role="radio" data-range="1h">1 h</button>
+              <button type="button" role="radio" data-range="12h">12 h</button>
+              <button type="button" role="radio" data-range="24h">24 h</button>
+              <button type="button" role="radio" data-range="7d">7 j</button>
+            </div>
+          </div>
+          <div class="metric-grid" id="metric-grid">
+            <figure class="card chart-card" data-chart="online">
+              <figcaption><span class="chart-title">Connexions actives</span><strong class="chart-value" id="mv-online">–</strong></figcaption>
+              <div class="chart" role="img" aria-label="Connexions actives dans le temps"></div>
+              <details class="chart-table"><summary>Voir les données</summary><div class="table-wrap"></div></details>
+            </figure>
+            <figure class="card chart-card" data-chart="cpu">
+              <figcaption><span class="chart-title">Processeur</span><strong class="chart-value" id="mv-cpu">–</strong></figcaption>
+              <div class="chart" role="img" aria-label="Utilisation du processeur dans le temps"></div>
+              <details class="chart-table"><summary>Voir les données</summary><div class="table-wrap"></div></details>
+            </figure>
+            <figure class="card chart-card" data-chart="mem">
+              <figcaption><span class="chart-title">Mémoire</span><strong class="chart-value" id="mv-mem">–</strong></figcaption>
+              <div class="chart" role="img" aria-label="Mémoire utilisée dans le temps"></div>
+              <details class="chart-table"><summary>Voir les données</summary><div class="table-wrap"></div></details>
+            </figure>
+            <figure class="card chart-card" data-chart="traffic">
+              <figcaption><span class="chart-title">Débit VPN</span><strong class="chart-value" id="mv-traffic">–</strong></figcaption>
+              <div class="legend" aria-hidden="true"><span class="key key-1"></span>Reçu<span class="key key-2"></span>Envoyé</div>
+              <div class="chart" role="img" aria-label="Débit reçu et envoyé dans le temps"></div>
+              <details class="chart-table"><summary>Voir les données</summary><div class="table-wrap"></div></details>
+            </figure>
+          </div>
+        </section>
         <div class="grid-2">
           <div class="card">
             <h3>Routage des clients</h3>
@@ -194,6 +228,7 @@
               <label>Interface de sortie (vide = auto)<input name="wan_interface" class="mono"></label>
               <label>MTU<input name="mtu" type="number" min="1280" max="9000"></label>
               <label>Keepalive (s)<input name="keepalive" type="number" min="0" max="3600"></label>
+              <label>FwMark de l'interface serveur<input name="fwmark" class="mono" placeholder="off, 51820 ou 0xca6c"></label>
             </div>
           </details>
           <p id="settings-error" class="form-error span-2" role="alert"></p>
@@ -275,6 +310,16 @@
           <label>Keepalive en secondes (vide = serveur, 0 = off)<input name="keepalive" type="number" min="0" max="3600"></label>
           <label>MTU (vide = serveur)<input name="mtu" type="number" min="1280" max="9000"></label>
           <label class="span-2">Point d'accès pour ce client (vide = serveur)<input name="endpoint" class="mono" placeholder="192.168.60.121"></label>
+          <label>Keepalive envoyé par le serveur (s)<input name="server_keepalive" type="number" min="0" max="3600" placeholder="aucun">
+            <span class="hint">Garde ouvert le NAT d'un site distant.</span></label>
+          <label>Port d'écoute fixe du client<input name="listen_port" type="number" min="1" max="65535" placeholder="aléatoire"></label>
+          <p class="span-2 label">Options exécutées sur l'appareil du client (wg-quick)</p>
+          <label>Table de routage (Table)<input name="table" class="mono" placeholder="auto (off, 1234, nom)"></label>
+          <label>Marque de paquets (FwMark)<input name="fwmark" class="mono" placeholder="off, 51820 ou 0xca6c"></label>
+          <label class="span-2">PreUp<input name="pre_up" class="mono" maxlength="500" placeholder="commande lancée avant l'activation"></label>
+          <label class="span-2">PostUp<input name="post_up" class="mono" maxlength="500" placeholder="iptables -A FORWARD -i %i -j ACCEPT"></label>
+          <label class="span-2">PreDown<input name="pre_down" class="mono" maxlength="500"></label>
+          <label class="span-2">PostDown<input name="post_down" class="mono" maxlength="500" placeholder="iptables -D FORWARD -i %i -j ACCEPT"></label>
         </div>
       </details>
       <p id="client-error" class="form-error" role="alert"></p>

@@ -1,12 +1,13 @@
 //! HTTPS web interface and JSON API.
 
 use crate::auth::{self, Sessions};
+use crate::metrics;
 use crate::state::{self, Peer, State, TunnelMode};
 use crate::system::{self, ApplyReport, Sys};
 use crate::update::{self, UpdateInfo};
 use crate::wg;
 use anyhow::{bail, Context, Result};
-use axum::extract::{ConnectInfo, Path as UrlPath, Request, State as AxState};
+use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State as AxState};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -40,6 +41,8 @@ pub struct App {
     pub update_info: Mutex<UpdateInfo>,
     pub updating: AtomicBool,
     pub exe: PathBuf,
+    pub metrics: std::sync::Mutex<metrics::History>,
+    pub metrics_path: PathBuf,
 }
 
 type Shared = Arc<App>;
@@ -105,6 +108,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/users/{username}/totp", post(reset_user_totp))
         .route("/api/update", get(get_update).post(run_update))
         .route("/api/update/check", post(check_update))
+        .route("/api/metrics", get(get_metrics))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
 }
@@ -537,6 +541,14 @@ struct PeerView {
     endpoint_override: Option<String>,
     ip6: Option<String>,
     expires_at: Option<u64>,
+    listen_port: Option<u16>,
+    table: Option<String>,
+    fwmark: Option<String>,
+    pre_up: String,
+    post_up: String,
+    pre_down: String,
+    post_down: String,
+    server_keepalive: Option<u16>,
     online: bool,
     latest_handshake: u64,
     rx_bytes: u64,
@@ -572,6 +584,14 @@ fn peer_view(
         endpoint_override: p.endpoint.clone(),
         ip6: settings.ipv6.then(|| settings.ip6_for(p.ip).to_string()),
         expires_at: p.expires_at,
+        listen_port: p.listen_port,
+        table: p.table.clone(),
+        fwmark: p.fwmark.clone(),
+        pre_up: p.pre_up.clone(),
+        post_up: p.post_up.clone(),
+        pre_down: p.pre_down.clone(),
+        post_down: p.post_down.clone(),
+        server_keepalive: p.server_keepalive,
         online: p.active(now)
             && s.latest_handshake > 0
             && now.saturating_sub(s.latest_handshake) < ONLINE_WINDOW,
@@ -694,6 +714,62 @@ pub struct PeerInput {
     pub endpoint: Option<String>,
     /// Unix time, empty = never.
     pub expires_at: Option<String>,
+    pub listen_port: Option<String>,
+    pub table: Option<String>,
+    pub fwmark: Option<String>,
+    pub pre_up: Option<String>,
+    pub post_up: Option<String>,
+    pub pre_down: Option<String>,
+    pub post_down: Option<String>,
+    pub server_keepalive: Option<String>,
+}
+
+/// wg-quick `Table`: off, auto, a table number or a table name.
+fn validate_table(raw: &str) -> Result<Option<String>> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let ok = v == "off"
+        || v == "auto"
+        || v.parse::<u32>().is_ok_and(|n| n > 0)
+        || (v.len() <= 32
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    if !ok {
+        bail!("invalid routing table {v:?} (off, auto, a number or a name)");
+    }
+    Ok(Some(v.to_string()))
+}
+
+/// `FwMark`: off, a decimal or 0x-hexadecimal 32-bit number.
+fn validate_fwmark(raw: &str) -> Result<Option<String>> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let ok = v == "off"
+        || v.parse::<u32>().is_ok()
+        || v.strip_prefix("0x")
+            .is_some_and(|h| u32::from_str_radix(h, 16).is_ok());
+    if !ok {
+        bail!("invalid firewall mark {v:?} (off, 1234 or 0x4d2)");
+    }
+    Ok(Some(v.to_string()))
+}
+
+/// wg-quick hook command run on the client: one line, written as typed.
+fn validate_script(raw: &str, key: &str) -> Result<String> {
+    if raw.contains(['\n', '\r']) {
+        bail!("{key} must fit on one line (chain commands with ;)");
+    }
+    if raw.chars().count() > 500 {
+        bail!("{key} is too long (500 characters max)");
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        bail!("{key} contains control characters");
+    }
+    Ok(raw.trim().to_string())
 }
 
 fn opt_number<T: std::str::FromStr>(raw: &str, what: &str) -> Result<Option<T>> {
@@ -826,6 +902,34 @@ pub fn apply_peer_input(st: &State, p: &mut Peer, input: &PeerInput) -> Result<(
     }
     if let Some(t) = &input.expires_at {
         p.expires_at = opt_number::<u64>(t, "expiry date")?;
+    }
+    if let Some(v) = &input.listen_port {
+        p.listen_port = opt_number::<u16>(v, "client listen port")?;
+        if p.listen_port == Some(0) {
+            p.listen_port = None;
+        }
+    }
+    if let Some(v) = &input.server_keepalive {
+        p.server_keepalive = opt_number::<u16>(v, "server keepalive")?;
+        if p.server_keepalive.is_some_and(|k| k > 3600) {
+            bail!("server keepalive must be between 0 and 3600 seconds");
+        }
+    }
+    if let Some(v) = &input.table {
+        p.table = validate_table(v)?;
+    }
+    if let Some(v) = &input.fwmark {
+        p.fwmark = validate_fwmark(v)?;
+    }
+    for (raw, slot, key) in [
+        (&input.pre_up, &mut p.pre_up, "PreUp"),
+        (&input.post_up, &mut p.post_up, "PostUp"),
+        (&input.pre_down, &mut p.pre_down, "PreDown"),
+        (&input.post_down, &mut p.post_down, "PostDown"),
+    ] {
+        if let Some(script) = raw {
+            *slot = validate_script(script, key)?;
+        }
     }
     Ok(())
 }
@@ -1061,6 +1165,7 @@ struct SettingsInput {
     ipv6: Option<bool>,
     vpn_cidr6: Option<String>,
     nat6: Option<bool>,
+    fwmark: Option<String>,
 }
 
 async fn get_settings(
@@ -1167,6 +1272,15 @@ fn apply_settings(st: &mut State, i: SettingsInput) -> Result<()> {
     }
     if let Some(v) = i.nat6 {
         s.nat6 = v;
+    }
+    if let Some(v) = i.fwmark {
+        s.fwmark = match validate_fwmark(&v)?.as_deref() {
+            None | Some("off") => None,
+            Some(m) => Some(match m.strip_prefix("0x") {
+                Some(h) => u32::from_str_radix(h, 16)?,
+                None => m.parse()?,
+            }),
+        };
     }
     s.check_ipv6_prefix()?;
     Ok(())
@@ -1297,6 +1411,94 @@ async fn run_update(
     Ok(Json(json!({ "updated_to": version, "restarting": true })))
 }
 
+// --- Metrics --------------------------------------------------------------------------------
+
+/// Sample CPU, memory, connections and traffic every 10 s.
+async fn metrics_sampler(app: Shared) {
+    let mut ticks: u64 = 0;
+    loop {
+        let iface = app.state.lock().await.settings.interface.clone();
+        let reading = tokio::task::block_in_place(|| {
+            let (cpu_times, mem_total, mem_used, cpus) = metrics::read_system();
+            let stats = system::peer_stats(&app.sys, &iface);
+            let now = state::now();
+            metrics::Reading {
+                cpu_times,
+                mem_total,
+                mem_used,
+                cpus,
+                online: stats
+                    .values()
+                    .filter(|s| {
+                        s.latest_handshake > 0
+                            && now.saturating_sub(s.latest_handshake) < ONLINE_WINDOW
+                    })
+                    .count() as u32,
+                rx_total: stats.values().map(|s| s.rx_bytes).sum(),
+                tx_total: stats.values().map(|s| s.tx_bytes).sum(),
+            }
+        });
+        let snapshot = {
+            let mut h = app.metrics.lock().unwrap_or_else(|e| e.into_inner());
+            h.record(state::now(), &reading);
+            // Persist every 5 minutes (and on the first sample).
+            (ticks % 30 == 0).then(|| h.clone())
+        };
+        if let Some(h) = snapshot {
+            if let Err(e) = h.save(&app.metrics_path) {
+                tracing::warn!("cannot save metrics: {e:#}");
+            }
+        }
+        ticks += 1;
+        tokio::time::sleep(Duration::from_secs(metrics::SAMPLE_SECS)).await;
+    }
+}
+
+#[derive(Deserialize)]
+struct MetricsQuery {
+    range: Option<String>,
+}
+
+async fn get_metrics(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Query(q): Query<MetricsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    let label = q.range.unwrap_or_else(|| "1h".into());
+    let range = metrics::Range::parse(&label).ok_or_else(|| {
+        ApiError::new(StatusCode::BAD_REQUEST, "range must be 1h, 12h, 24h or 7d")
+    })?;
+    let h = app.metrics.lock().unwrap_or_else(|e| e.into_inner());
+    let now = state::now();
+    let (step, points) = h.range(range, now);
+    // Compact rows: [t, cpu %, memory used, online, rx B/s, tx B/s]
+    let rows: Vec<serde_json::Value> = points
+        .iter()
+        .map(|p| {
+            json!([
+                p.t,
+                (p.cpu * 10.0).round() / 10.0,
+                p.mem,
+                (p.online * 10.0).round() / 10.0,
+                p.rx.round(),
+                p.tx.round()
+            ])
+        })
+        .collect();
+    Ok(Json(json!({
+        "range": label,
+        "seconds": range.seconds(),
+        "step": step,
+        "now": now,
+        "mem_total": h.mem_total,
+        "cpus": h.cpus,
+        "latest": h.latest(),
+        "points": rows,
+    })))
+}
+
 // --- Server ---------------------------------------------------------------------------------
 
 pub struct ServeOptions {
@@ -1326,6 +1528,7 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         tracing::info!(backend = ?r.backend, wan = %r.wan_interface, nat = st.settings.nat, "network configured");
         report = Some(r);
     }
+    let metrics_path = state_path.with_file_name("metrics.json");
     let app = Arc::new(App {
         state: Mutex::new(st),
         state_path,
@@ -1340,6 +1543,8 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         }),
         updating: AtomicBool::new(false),
         exe: update::executable_path().context("cannot locate the cursus executable")?,
+        metrics: std::sync::Mutex::new(metrics::History::load(&metrics_path)),
+        metrics_path,
     });
     if update::checks_enabled() {
         tokio::spawn(update_checker(app.clone()));
@@ -1347,6 +1552,7 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
     if app.apply_enabled {
         tokio::spawn(expiry_enforcer(app.clone()));
     }
+    tokio::spawn(metrics_sampler(app.clone()));
     let router = router(app);
     let mut servers = tokio::task::JoinSet::new();
     let tls_cfg = match &opts.tls {
@@ -1543,6 +1749,76 @@ mod tests {
             name: Some(name.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn wg_quick_client_options() {
+        let s = st();
+        let p = new_peer(
+            &s,
+            &PeerInput {
+                listen_port: Some("51821".into()),
+                table: Some("off".into()),
+                fwmark: Some("0x4d2".into()),
+                post_up: Some(
+                    "iptables -A FORWARD -i %i -j ACCEPT; sysctl -w net.ipv4.ip_forward=1".into(),
+                ),
+                server_keepalive: Some("25".into()),
+                ..named("router")
+            },
+        )
+        .unwrap();
+        let mut s2 = s.clone();
+        s2.peers.push(p.clone());
+        let conf = wg::render_client_conf(&s2, &p);
+        assert!(conf.contains("ListenPort = 51821"));
+        assert!(conf.contains("Table = off"));
+        assert!(conf.contains("FwMark = 0x4d2"));
+        assert!(conf.contains("PostUp = iptables -A FORWARD -i %i -j ACCEPT; sysctl"));
+        assert!(!conf.contains("PreUp"));
+        assert!(wg::render_server_conf(&s2).contains("PersistentKeepalive = 25"));
+
+        let bad = |input: PeerInput| new_peer(&s, &input).is_err();
+        assert!(
+            bad(PeerInput {
+                pre_up: Some("a\nb".into()),
+                ..named("x")
+            }),
+            "multi-line"
+        );
+        assert!(bad(PeerInput {
+            table: Some("main table".into()),
+            ..named("x")
+        }));
+        assert!(bad(PeerInput {
+            fwmark: Some("0xZZ".into()),
+            ..named("x")
+        }));
+        assert!(bad(PeerInput {
+            listen_port: Some("70000".into()),
+            ..named("x")
+        }));
+
+        let mut s3 = s.clone();
+        apply_settings(
+            &mut s3,
+            SettingsInput {
+                fwmark: Some("0xca6c".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s3.settings.fwmark, Some(0xca6c));
+        assert!(wg::render_server_conf(&s3).contains("FwMark = 51820"));
+        apply_settings(
+            &mut s3,
+            SettingsInput {
+                fwmark: Some("off".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s3.settings.fwmark, None);
     }
 
     #[test]

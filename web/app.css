@@ -270,3 +270,64 @@ details.advanced[open] summary { margin-bottom: 4px; }
 .badge.key { color: var(--muted); }
 .grow { flex: 1; min-width: 0; }
 .toggle-row .form-grid.inner { margin-top: 12px; }
+
+/* Metrics (dark data-viz palette: series 1 blue #338ced, series 2 orange #e76624) */
+:root {
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --grid: #262c3b;
+  --baseline: #3a4153;
+}
+.metrics { margin: 0 0 14px; }
+.metrics-head { display: flex; align-items: center; justify-content: flex-start; gap: 16px; margin-bottom: 12px; flex-wrap: wrap; }
+.metrics-head h3 { margin: 0; }
+.range-picker { display: inline-flex; padding: 3px; gap: 2px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-2); }
+.range-picker button {
+  appearance: none; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 600;
+  padding: 5px 12px; border-radius: 7px; cursor: pointer;
+}
+.range-picker button:hover { background: var(--surface-2); color: var(--text); }
+.range-picker button[aria-checked="true"] { background: var(--surface-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-2); }
+.metric-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; transition: opacity .2s; }
+.metric-grid.loading { opacity: .55; }
+.chart-card { margin: 0; padding: 16px 18px 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.chart-card figcaption { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.chart-title { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; }
+.chart-value { font-size: 20px; font-weight: 650; }
+.legend { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.legend .key { display: inline-block; width: 14px; height: 2px; border-radius: 2px; margin-left: 8px; }
+.legend .key:first-child { margin-left: 0; }
+.key-1 { background: var(--series-1); }
+.key-2 { background: var(--series-2); }
+.chart { position: relative; height: 170px; outline: none; }
+.chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.chart:focus-visible { box-shadow: 0 0 0 2px var(--accent); border-radius: 6px; }
+.chart .empty-msg { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
+.chart-tip {
+  position: absolute; top: 4px; pointer-events: none; z-index: 2; min-width: 120px;
+  background: var(--surface-2); border: 1px solid var(--border-2); border-radius: 10px; padding: 8px 10px;
+  box-shadow: var(--shadow); font-size: 12px; white-space: nowrap;
+}
+.chart-tip .tip-time { color: var(--muted); margin-bottom: 4px; }
+.chart-tip .tip-row { display: flex; align-items: center; gap: 8px; }
+.chart-tip .tip-row strong { font-size: 13px; font-variant-numeric: tabular-nums; }
+.chart-tip .tip-row span:last-child { color: var(--muted); }
+.chart-tip .key { display: inline-block; width: 12px; height: 2px; border-radius: 2px; }
+.chart-table summary { color: var(--muted); font-size: 12px; cursor: pointer; }
+.chart-table .table-wrap { max-height: 220px; overflow: auto; margin-top: 8px; }
+.chart-table table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart-table th, .chart-table td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.chart-table th:first-child, .chart-table td:first-child { text-align: left; }
+@media (max-width: 1000px) { .metric-grid { grid-template-columns: 1fr; } }
+.chart .grid { stroke: var(--grid); stroke-width: 1; }
+.chart .baseline { stroke: var(--baseline); stroke-width: 1; }
+.chart .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.chart .area { stroke: none; fill-opacity: .1; }
+.chart .line.s1 { stroke: var(--series-1); }
+.chart .line.s2 { stroke: var(--series-2); }
+.chart .area.s1 { fill: var(--series-1); }
+.chart .dot { stroke: #141823; stroke-width: 2; }
+.chart .dot.s1 { fill: var(--series-1); }
+.chart .dot.s2 { fill: var(--series-2); }
+.chart .crosshair { stroke: var(--muted); stroke-width: 1; opacity: .6; }

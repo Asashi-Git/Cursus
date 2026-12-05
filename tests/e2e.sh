@@ -85,6 +85,16 @@ code=$(curl -sk -o /dev/null -w '%{http_code}' "$API/api/peers")
 "${C[@]}" -f -d "{\"username\":\"admin\",\"password\":\"$PASS\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/login" >/dev/null \
   || fail "valid login refused"
 
+step "Metrics: first sample and validation"
+"${C[@]}" -f "$API/api/metrics?range=1h" >"$WORK/m1.json" || fail "metrics endpoint failed"
+grep -q '"points":\[\[' "$WORK/m1.json" || fail "no metrics sample: $(cat "$WORK/m1.json")"
+grep -Eq '"mem_total":[1-9]' "$WORK/m1.json" || fail "memory total not read from /proc/meminfo"
+grep -Eq '"cpus":[1-9]' "$WORK/m1.json" || fail "CPU count missing"
+[ -f "$(dirname "$STATE")/metrics.json" ] || fail "metrics history not saved"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' "$API/api/metrics?range=30d")
+[ "$code" = 400 ] || fail "invalid range accepted ($code)"
+for r in 12h 24h 7d; do "${C[@]}" -f "$API/api/metrics?range=$r" >/dev/null || fail "range $r failed"; done
+
 step "Second user with the same rights"
 code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d '{"username":"bob","password":"bob-password-1234","code":"000000"}' "$API/api/users")
 [ "$code" = 403 ] || fail "user created with a wrong 2FA code ($code)"
@@ -252,6 +262,19 @@ if command -v nft >/dev/null; then
   "${C[@]}" -f -X PUT -d '{"firewall":"auto"}' "$API/api/settings" >/dev/null
   nft delete table inet cursus 2>/dev/null || true
 fi
+
+step "Metrics: the connected client and its traffic are counted"
+# alice has exchanged traffic for a while: wait for a sample that sees it.
+seen=""
+for _ in $(seq 1 15); do
+  seen_by_lan >/dev/null
+  latest="$("${C[@]}" -f "$API/api/metrics?range=1h" | sed -n 's/.*"latest":{\([^}]*\)}.*/\1/p')"
+  if echo "$latest" | grep -Eq '"online":[1-9]' && echo "$latest" | grep -Eq '"rx":[0-9]*[1-9]'; then seen=1; break; fi
+  sleep 2
+done
+echo "latest sample: $latest"
+[ -n "$seen" ] || fail "metrics never counted the online client and its traffic"
+echo "$latest" | grep -Eq '"cpu":[0-9]' || fail "no CPU value"
 
 step "Disable then revoke: client loses access"
 "${C[@]}" -f -X PATCH -d '{"enabled":false}' "$API/api/peers/alice" >/dev/null

@@ -264,6 +264,7 @@ async function refresh() {
     renderDashboard();
     renderClients();
     renderUpdate();
+    if (!$("#view-dashboard").classList.contains("hidden")) loadMetrics();
   } catch (err) {
     if (err.status !== 401) toast(err.message, true);
   }
@@ -421,8 +422,15 @@ function openClientDialog(peer) {
     f.keepalive.value = peer.keepalive ?? "";
     f.mtu.value = peer.mtu ?? "";
     f.endpoint.value = peer.endpoint_override || "";
+    f.server_keepalive.value = peer.server_keepalive ?? "";
+    f.listen_port.value = peer.listen_port ?? "";
+    f.table.value = peer.table || "";
+    f.fwmark.value = peer.fwmark || "";
+    for (const k of ["pre_up", "post_up", "pre_down", "post_down"]) f[k].value = peer[k] || "";
     adv.open = !!(peer.description || peer.expires_at || peer.routed_networks.length || !peer.has_private_key
-      || peer.keepalive != null || peer.mtu != null || peer.endpoint_override);
+      || peer.keepalive != null || peer.mtu != null || peer.endpoint_override || peer.server_keepalive != null
+      || peer.listen_port != null || peer.table || peer.fwmark || peer.pre_up || peer.post_up
+      || peer.pre_down || peer.post_down);
   } else {
     f.dns.value = ui.settings?.default_dns || "";
     renderPresetChips(presets.slice(0, 1));
@@ -455,6 +463,14 @@ $("#client-form").addEventListener("submit", async (e) => {
     keepalive: f.keepalive.value.trim(),
     mtu: f.mtu.value.trim(),
     endpoint: f.endpoint.value.trim(),
+    server_keepalive: f.server_keepalive.value.trim(),
+    listen_port: f.listen_port.value.trim(),
+    table: f.table.value.trim(),
+    fwmark: f.fwmark.value.trim(),
+    pre_up: f.pre_up.value,
+    post_up: f.post_up.value,
+    pre_down: f.pre_down.value,
+    post_down: f.post_down.value,
   };
   if (f.ip.value.trim()) body.ip = f.ip.value.trim();
   if (f.public_key.value.trim()) body.public_key = f.public_key.value.trim();
@@ -569,6 +585,7 @@ function fillSettings() {
   f.wan_interface.value = s.wan_interface;
   f.mtu.value = s.mtu;
   f.keepalive.value = s.keepalive;
+  f.fwmark.value = s.fwmark ?? "";
   $("#settings-error").textContent = "";
 }
 
@@ -591,6 +608,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
     wan_interface: f.wan_interface.value.trim(),
     mtu: Number(f.mtu.value),
     keepalive: Number(f.keepalive.value),
+    fwmark: f.fwmark.value.trim(),
   };
   const portChanged = ui.settings && body.listen_port !== ui.settings.listen_port;
   setBusy(f, true);
@@ -723,6 +741,286 @@ $("#update-go").addEventListener("click", async () => {
     } catch { /* server restarting */ }
   }
   $("#update-step").textContent = "Le service ne répond pas encore. Vérifiez « systemctl status cursus » puis rechargez la page.";
+});
+
+// --- Metrics charts ------------------------------------------------------------
+// Line charts in plain SVG: one measure per chart (no dual axis), 2px lines,
+// 10% area wash, end dot with a surface ring, hairline grid, crosshair tooltip
+// on pointer and keyboard, and a table view for every chart.
+
+const RANGES = ["1h", "12h", "24h", "7d"];
+ui.range = RANGES.includes(localStorage.getItem("cursus-range")) ? localStorage.getItem("cursus-range") : "1h";
+ui.metrics = null;
+
+const fmtPct = (v) => `${v.toLocaleString("fr-FR", { maximumFractionDigits: v < 10 ? 1 : 0 })} %`;
+const fmtCount = (v) => v.toLocaleString("fr-FR", { maximumFractionDigits: 1 });
+const fmtRate = (v) => `${bytes(v)}/s`;
+
+/** Round an axis maximum up to 1, 2, 2.5 or 5 x 10^n. */
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const e = 10 ** Math.floor(Math.log10(v));
+  const f = v / e;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * e;
+}
+
+/** Round up in the unit the axis will display (o, Ko, Mo… = powers of 1024). */
+function niceBytes(v) {
+  if (!(v > 0)) return 1024;
+  const unit = 1024 ** Math.max(0, Math.floor(Math.log(v) / Math.log(1024)));
+  return niceMax(v / unit) * unit;
+}
+
+const CHARTS = {
+  online: {
+    series: [{ i: 3, label: "Connexions", cls: "s1" }],
+    fmt: fmtCount,
+    // Whole connections only: a multiple of 4 gives integer ticks.
+    yMax: (_d, max) => Math.max(4, Math.ceil(max / 4) * 4),
+    current: (p) => fmtCount(p.online),
+  },
+  cpu: {
+    series: [{ i: 1, label: "Processeur", cls: "s1" }],
+    fmt: fmtPct,
+    yMax: () => 100,
+    current: (p, d) => `${fmtPct(p.cpu)}${d.cpus ? ` · ${d.cpus} cœur${d.cpus > 1 ? "s" : ""}` : ""}`,
+  },
+  mem: {
+    series: [{ i: 2, label: "Mémoire utilisée", cls: "s1" }],
+    fmt: (v) => bytes(v),
+    yMax: (d, max) => d.mem_total || niceMax(max),
+    current: (p, d) => (d.mem_total ? `${bytes(p.mem)} / ${bytes(d.mem_total)}` : bytes(p.mem)),
+  },
+  traffic: {
+    series: [
+      { i: 4, label: "Reçu", cls: "s1" },
+      { i: 5, label: "Envoyé", cls: "s2" },
+    ],
+    fmt: fmtRate,
+    yMax: (_d, max) => niceBytes(max),
+    current: (p) => `↓ ${fmtRate(p.rx)} · ↑ ${fmtRate(p.tx)}`,
+  },
+};
+
+function timeTick(t) {
+  const d = new Date(t * 1000);
+  return ui.range === "7d"
+    ? d.toLocaleDateString("fr-FR", { weekday: "short", day: "numeric" })
+    : d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+}
+
+function fullTime(t) {
+  return new Date(t * 1000).toLocaleString("fr-FR", {
+    weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+  });
+}
+
+function drawChart(card, data) {
+  const cfg = CHARTS[card.dataset.chart];
+  const el = $(".chart", card);
+  const pts = data.points;
+  $(".chart-value", card).textContent = data.latest ? cfg.current(data.latest, data) : "–";
+  renderTable(card, cfg, pts);
+  if (!pts.length) {
+    el.innerHTML = `<div class="empty-msg">Pas encore de données (un point toutes les 10 s)</div>`;
+    return;
+  }
+  const W = el.clientWidth || 400;
+  const H = el.clientHeight || 170;
+  const m = { l: 56, r: 12, t: 8, b: 22 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+  const t1 = data.now;
+  const t0 = t1 - data.seconds;
+  const max = Math.max(0, ...cfg.series.flatMap((s) => pts.map((p) => p[s.i])));
+  const yMax = cfg.yMax(data, max);
+  const x = (t) => m.l + ((t - t0) / (t1 - t0)) * iw;
+  const y = (v) => m.t + ih - (Math.min(v, yMax) / yMax) * ih;
+  const r = (n) => Math.round(n * 10) / 10;
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">`;
+  // Gridlines and y ticks (recessive hairlines, secondary ink).
+  for (let k = 0; k <= 4; k++) {
+    const v = (yMax * k) / 4;
+    const yy = r(y(v)) + 0.5;
+    svg += `<line class="${k ? "grid" : "baseline"}" x1="${m.l}" x2="${W - m.r}" y1="${yy}" y2="${yy}"/>`;
+    svg += `<text class="tick" x="${m.l - 8}" y="${yy + 4}" text-anchor="end">${esc(cfg.fmt(v))}</text>`;
+  }
+  for (let k = 0; k <= 4; k++) {
+    const t = t0 + ((t1 - t0) * k) / 4;
+    const anchor = k === 0 ? "start" : k === 4 ? "end" : "middle";
+    svg += `<text class="tick" x="${r(x(t))}" y="${H - 4}" text-anchor="${anchor}">${esc(timeTick(t))}</text>`;
+  }
+  // Break the line where samples are missing (server stopped).
+  const segments = [];
+  let cur = [];
+  pts.forEach((p, k) => {
+    if (k && p[0] - pts[k - 1][0] > data.step * 2.5) {
+      segments.push(cur);
+      cur = [];
+    }
+    cur.push(p);
+  });
+  segments.push(cur);
+  const single = cfg.series.length === 1;
+  for (const s of cfg.series) {
+    for (const seg of segments) {
+      const line = seg.map((p, k) => `${k ? "L" : "M"}${r(x(p[0]))},${r(y(p[s.i]))}`).join("");
+      if (single && seg.length > 1) {
+        const base = r(y(0));
+        svg += `<path class="area ${s.cls}" d="${line}L${r(x(seg.at(-1)[0]))},${base}L${r(x(seg[0][0]))},${base}Z"/>`;
+      }
+      svg += `<path class="line ${s.cls}" d="${line}"/>`;
+    }
+    const last = pts.at(-1);
+    svg += `<circle class="dot ${s.cls}" cx="${r(x(last[0]))}" cy="${r(y(last[s.i]))}" r="4"/>`;
+  }
+  svg += `<line class="crosshair" y1="${m.t}" y2="${m.t + ih}" x1="0" x2="0" visibility="hidden"/>`;
+  for (const s of cfg.series) svg += `<circle class="dot hover ${s.cls}" r="4" visibility="hidden"/>`;
+  svg += `</svg><div class="chart-tip" hidden></div>`;
+  el.innerHTML = svg;
+  el.tabIndex = 0;
+  el._chart = { pts, cfg, x, y, m, iw, W, index: pts.length - 1 };
+}
+
+function showPoint(el, index) {
+  const c = el._chart;
+  if (!c) return;
+  c.index = Math.max(0, Math.min(c.pts.length - 1, index));
+  const p = c.pts[c.index];
+  const px = c.x(p[0]);
+  const cross = $(".crosshair", el);
+  cross.setAttribute("x1", px);
+  cross.setAttribute("x2", px);
+  cross.setAttribute("visibility", "visible");
+  $$(".dot.hover", el).forEach((dot, k) => {
+    dot.setAttribute("cx", px);
+    dot.setAttribute("cy", c.y(p[c.cfg.series[k].i]));
+    dot.setAttribute("visibility", "visible");
+  });
+  const tip = $(".chart-tip", el);
+  tip.replaceChildren();
+  const time = document.createElement("div");
+  time.className = "tip-time";
+  time.textContent = fullTime(p[0]);
+  tip.append(time);
+  for (const s of c.cfg.series) {
+    const row = document.createElement("div");
+    row.className = "tip-row";
+    const key = document.createElement("span");
+    key.className = `key key-${s.cls.slice(1)}`;
+    const value = document.createElement("strong");
+    value.textContent = c.cfg.fmt(p[s.i]);
+    const label = document.createElement("span");
+    label.textContent = s.label;
+    row.append(key, value, label);
+    tip.append(row);
+  }
+  tip.hidden = false;
+  // Keep the tooltip inside the chart, on the side away from the pointer.
+  const left = px + 12 + tip.offsetWidth > c.W ? px - 12 - tip.offsetWidth : px + 12;
+  tip.style.left = `${Math.max(0, left)}px`;
+}
+
+function hidePoint(el) {
+  $$(".crosshair, .dot.hover", el).forEach((n) => n.setAttribute("visibility", "hidden"));
+  const tip = $(".chart-tip", el);
+  if (tip) tip.hidden = true;
+}
+
+function nearestIndex(pts, t) {
+  let lo = 0;
+  let hi = pts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (pts[mid][0] < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > 0 && t - pts[lo - 1][0] < pts[lo][0] - t ? lo - 1 : lo;
+}
+
+$$(".chart-card .chart").forEach((el) => {
+  el.addEventListener("pointermove", (e) => {
+    const c = el._chart;
+    if (!c) return;
+    const box = el.getBoundingClientRect();
+    const px = ((e.clientX - box.left) / box.width) * c.W;
+    const t0 = c.pts[0][0];
+    const tEnd = c.pts.at(-1)[0];
+    // Invert x(): pixel -> time, then snap to the nearest sample.
+    const tx = (px - c.m.l) / c.iw;
+    const t = ui.metrics ? ui.metrics.now - ui.metrics.seconds + tx * ui.metrics.seconds : t0 + tx * (tEnd - t0);
+    showPoint(el, nearestIndex(c.pts, t));
+  });
+  el.addEventListener("pointerleave", () => hidePoint(el));
+  el.addEventListener("focus", () => el._chart && showPoint(el, el._chart.index));
+  el.addEventListener("blur", () => hidePoint(el));
+  el.addEventListener("keydown", (e) => {
+    const c = el._chart;
+    if (!c) return;
+    const moves = { ArrowLeft: -1, ArrowRight: 1, PageUp: -10, PageDown: 10, Home: -1e9, End: 1e9 };
+    if (e.key in moves) {
+      e.preventDefault();
+      showPoint(el, c.index + moves[e.key]);
+    }
+  });
+});
+
+function renderTable(card, cfg, pts) {
+  const wrap = $(".table-wrap", card);
+  if (!pts.length) {
+    wrap.textContent = "Aucune donnée.";
+    return;
+  }
+  // At most 60 rows, evenly spread, newest first.
+  const stride = Math.max(1, Math.ceil(pts.length / 60));
+  const rows = [];
+  for (let k = pts.length - 1; k >= 0; k -= stride) rows.push(pts[k]);
+  const head = `<tr><th>Heure</th>${cfg.series.map((s) => `<th>${esc(s.label)}</th>`).join("")}</tr>`;
+  const body = rows
+    .map((p) => `<tr><td>${esc(fullTime(p[0]))}</td>${cfg.series.map((s) => `<td>${esc(cfg.fmt(p[s.i]))}</td>`).join("")}</tr>`)
+    .join("");
+  wrap.innerHTML = `<table><thead>${head}</thead><tbody>${body}</tbody></table>`;
+}
+
+function renderMetrics() {
+  if (!ui.metrics) return;
+  $$(".chart-card").forEach((card) => drawChart(card, ui.metrics));
+}
+
+function renderRangePicker() {
+  $$(".range-picker button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.range === ui.range)));
+}
+
+async function loadMetrics() {
+  try {
+    const data = await api("GET", `/api/metrics?range=${ui.range}`);
+    if (data.range !== ui.range) return; // a newer range was picked meanwhile
+    ui.metrics = data;
+    renderMetrics();
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, true);
+  } finally {
+    $("#metric-grid").classList.remove("loading");
+  }
+}
+
+$$(".range-picker button").forEach((b) =>
+  b.addEventListener("click", () => {
+    ui.range = b.dataset.range;
+    localStorage.setItem("cursus-range", ui.range);
+    renderRangePicker();
+    // Keep the previous frame, dimmed, while the new range loads.
+    $("#metric-grid").classList.add("loading");
+    loadMetrics();
+  }),
+);
+renderRangePicker();
+
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(renderMetrics, 150);
 });
 
 // --- Global actions (event delegation, CSP-friendly) ------------------------------

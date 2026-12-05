@@ -25,6 +25,11 @@ une interface web moderne (thème sombre) protégée par mot de passe **et** dou
   - IP fixe, keepalive, MTU et point d'accès propres au client, description, date d'expiration ;
   - DNS avec domaines de recherche.
 - **Pare-feu** : isolation des clients entre eux, et connexions LAN → clients autorisables.
+- **Options `wg-quick` du client** : port d'écoute fixe, `Table`, `FwMark`, scripts
+  `PreUp`/`PostUp`/`PreDown`/`PostDown` ; côté serveur, keepalive vers un client (NAT d'un site
+  distant) et `FwMark` de l'interface.
+- **Tableau de bord** : connexions actives, processeur, mémoire et débit VPN en graphiques sur
+  1 h, 12 h, 24 h ou 7 jours (un point toutes les 10 s, historique conservé au redémarrage).
 - **IPv6 dans le tunnel (double pile)**, en option : préfixe ULA aléatoire, chaque client reçoit
   l'IPv6 qui correspond à son IPv4 (`10.0.0.5` → `fd…::5`), NAT66 vers Internet ou IPv6 routé.
   Sans IPv6, un tunnel complet bloque l'IPv6 du client pour éviter les fuites.
