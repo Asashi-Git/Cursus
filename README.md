@@ -17,6 +17,14 @@ une interface web moderne (thème sombre) protégée par mot de passe **et** dou
   droits que l'administrateur. Création, suppression et réinitialisation de la 2FA depuis
   l'interface, confirmées par le code 2FA de la personne qui agit.
 - **Tunnel complet ou partiel** au choix pour chaque client, avec des réseaux prédéfinis.
+- **Options WireGuard avancées par client** :
+  - tunnel complet *sans les réseaux locaux* (le client garde son imprimante, sa box…) ;
+  - restriction imposée par le pare-feu du serveur en tunnel partiel ;
+  - réseaux situés derrière un client (site à site) : route et `AllowedIPs` gérés automatiquement ;
+  - clé publique générée sur l'appareil (la clé privée ne passe jamais par le serveur) ;
+  - IP fixe, keepalive, MTU et point d'accès propres au client, description, date d'expiration ;
+  - DNS avec domaines de recherche.
+- **Pare-feu** : isolation des clients entre eux, et connexions LAN → clients autorisables.
 - **IP des clients conservée (mode routé)** : le trafic des clients traverse le serveur avec leur
   propre IP VPN (`10.0.0.x`), jamais masquée derrière l'IP du serveur. Vos règles de pare-feu
   (pfSense, …) peuvent donc cibler chaque client. Le NAT reste disponible en option.

@@ -310,22 +310,43 @@ function renderDashboard() {
 
 // --- Clients -------------------------------------------------------------------
 
+const dateFmt = (ts) => new Date(ts * 1000).toLocaleDateString("fr-FR");
+const toDateInput = (ts) => {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+// End of the chosen day, local time.
+const fromDateInput = (v) => (v ? String(Math.floor(new Date(`${v}T23:59:59`).getTime() / 1000)) : "");
+
 function renderClients() {
   const q = $("#client-search").value.trim().toLowerCase();
-  const rows = ui.peers.filter((p) => !q || p.name.toLowerCase().includes(q) || p.ip.includes(q));
+  const rows = ui.peers.filter((p) => !q || p.name.toLowerCase().includes(q) || p.ip.includes(q)
+    || (p.description || "").toLowerCase().includes(q));
   $("#clients-empty").classList.toggle("hidden", ui.peers.length > 0);
   $("#clients-body").innerHTML = rows
     .map((p) => {
-      const dot = !p.enabled ? "off" : p.online ? "on" : "";
-      const mode = p.mode === "full"
-        ? `<span class="badge full">Complet</span>`
-        : `<span class="badge split">Partiel</span><span class="sub mono">${esc(p.split_networks.join(", "))}</span>`;
+      const dot = !p.enabled || p.expired ? "off" : p.online ? "on" : "";
+      let mode;
+      if (p.mode === "full") {
+        mode = `<span class="badge full">Complet</span>`;
+        if (p.exclude_private) mode += `<span class="sub">sans réseaux locaux</span>`;
+      } else {
+        mode = `<span class="badge split">Partiel${p.restrict ? " · imposé" : ""}</span><span class="sub mono">${esc(p.split_networks.join(", "))}</span>`;
+      }
+      const badges = [];
+      if (!p.enabled) badges.push(`<span class="badge disabled">désactivé</span>`);
+      if (p.expired) badges.push(`<span class="badge disabled">expiré</span>`);
+      else if (p.expires_at) badges.push(`<span class="badge">expire le ${dateFmt(p.expires_at)}</span>`);
+      if (p.routed_networks.length) badges.push(`<span class="badge site" title="${esc(p.routed_networks.join(", "))}">site</span>`);
+      if (!p.has_private_key) badges.push(`<span class="badge key">clé appareil</span>`);
       const n = esc(p.name);
+      const sub = [p.description ? esc(p.description) : "", p.endpoint ? esc(p.endpoint) : "aucune connexion"]
+        .filter(Boolean).join(" · ");
       return `<tr>
-        <td><div class="client-name"><span class="dot ${dot}"></span><div>${n}
-          ${p.enabled ? "" : `<span class="badge disabled">désactivé</span>`}
-          <span class="sub">${p.endpoint ? esc(p.endpoint) : "aucune connexion"}</span></div></div></td>
-        <td class="mono">${esc(p.ip)}</td>
+        <td><div class="client-name"><span class="dot ${dot}"></span><div>${n}<span class="badges">${badges.join("")}</span>
+          <span class="sub">${sub}</span></div></div></td>
+        <td class="mono">${esc(p.ip)}${p.routed_networks.length ? `<span class="sub mono">+ ${esc(p.routed_networks.join(", "))}</span>` : ""}</td>
         <td>${mode}</td>
         <td>${ago(p.latest_handshake)}</td>
         <td><span class="sub">↓ ${bytes(p.rx_bytes)}</span><span class="sub">↑ ${bytes(p.tx_bytes)}</span></td>
@@ -348,11 +369,18 @@ function renderPresetChips(selected = []) {
     : `<span class="muted">Aucun réseau prédéfini (voir Paramètres).</span>`;
 }
 
+/** Show the options that make sense for the selected tunnel mode. */
 function updateSplitBox() {
-  const split = $("#client-form").mode.value === "split";
-  $("#split-box").classList.toggle("hidden", !split);
+  const f = $("#client-form");
+  const split = f.mode.value === "split";
+  const keepLocal = !split && f.exclude_private.checked;
+  $("#split-box").classList.toggle("hidden", !split && !keepLocal);
+  $("#split-label").textContent = split ? "Réseaux joints via le VPN" : "Réseaux privés à joindre quand même via le VPN";
+  $$(".full-only", f).forEach((el) => el.classList.toggle("hidden", split));
+  $$(".split-only", f).forEach((el) => el.classList.toggle("hidden", !split));
 }
 $$("#client-form [name=mode]").forEach((r) => r.addEventListener("change", updateSplitBox));
+$("#client-form [name=exclude_private]").addEventListener("change", updateSplitBox);
 
 function openClientDialog(peer) {
   const f = $("#client-form");
@@ -364,18 +392,35 @@ function openClientDialog(peer) {
   f.name.disabled = !!peer;
   $$(".edit-only", f).forEach((el) => el.classList.toggle("hidden", !peer));
   const presets = ui.settings?.split_presets || [];
+  const adv = $("details.advanced", f);
   if (peer) {
     f.name.value = peer.name;
     f.mode.value = peer.mode;
     f.dns.value = peer.dns;
     f.preshared_key.checked = peer.has_psk;
     f.enabled.checked = peer.enabled;
+    f.exclude_private.checked = peer.exclude_private;
+    f.restrict.checked = peer.restrict;
     f.custom_networks.value = peer.split_networks.filter((n) => !presets.includes(n)).join(", ");
     renderPresetChips(peer.split_networks);
+    f.description.value = peer.description || "";
+    f.ip.value = peer.ip;
+    f.expires_at.value = toDateInput(peer.expires_at);
+    f.routed_networks.value = peer.routed_networks.join(", ");
+    f.public_key.value = peer.has_private_key ? "" : peer.public_key;
+    f.keepalive.value = peer.keepalive ?? "";
+    f.mtu.value = peer.mtu ?? "";
+    f.endpoint.value = peer.endpoint_override || "";
+    adv.open = !!(peer.description || peer.expires_at || peer.routed_networks.length || !peer.has_private_key
+      || peer.keepalive != null || peer.mtu != null || peer.endpoint_override);
   } else {
     f.dns.value = ui.settings?.default_dns || "";
     renderPresetChips(presets.slice(0, 1));
+    adv.open = false;
   }
+  f.keepalive.placeholder = `serveur : ${ui.settings?.keepalive ?? 25}`;
+  f.mtu.placeholder = `serveur : ${ui.settings?.mtu ?? 1420}`;
+  f.endpoint.placeholder = ui.settings?.endpoint || "";
   updateSplitBox();
   $("#client-dialog").showModal();
   (peer ? f.dns : f.name).focus();
@@ -386,12 +431,23 @@ $("#client-form").addEventListener("submit", async (e) => {
   const f = e.target;
   const nets = $$("#preset-chips input:checked").map((i) => i.value);
   f.custom_networks.value.split(",").map((s) => s.trim()).filter(Boolean).forEach((n) => nets.push(n));
+  const split = f.mode.value === "split";
   const body = {
     mode: f.mode.value,
-    split_networks: nets,
+    split_networks: split || f.exclude_private.checked ? nets : [],
+    exclude_private: !split && f.exclude_private.checked,
+    restrict: split && f.restrict.checked,
     dns: f.dns.value.trim(),
     preshared_key: f.preshared_key.checked,
+    description: f.description.value.trim(),
+    expires_at: fromDateInput(f.expires_at.value),
+    routed_networks: f.routed_networks.value.split(",").map((s) => s.trim()).filter(Boolean),
+    keepalive: f.keepalive.value.trim(),
+    mtu: f.mtu.value.trim(),
+    endpoint: f.endpoint.value.trim(),
   };
+  if (f.ip.value.trim()) body.ip = f.ip.value.trim();
+  if (f.public_key.value.trim()) body.public_key = f.public_key.value.trim();
   setBusy(f, true);
   $("#client-error").textContent = "";
   try {
@@ -417,8 +473,13 @@ $("#client-form").addEventListener("submit", async (e) => {
 
 async function showConfig(name) {
   const base = `/api/peers/${encodeURIComponent(name)}`;
+  const peer = ui.peers.find((p) => p.name === name);
+  // A client created right now may not be in ui.peers yet: assume a server-side key.
+  const hasKey = peer ? peer.has_private_key : true;
   $("#config-title").textContent = `Configuration de ${name}`;
-  $("#config-qr").src = `${base}/qr?t=${Date.now()}`;
+  $("#config-qr-box").classList.toggle("hidden", !hasKey);
+  $("#config-nokey").classList.toggle("hidden", hasKey);
+  if (hasKey) $("#config-qr").src = `${base}/qr?t=${Date.now()}`;
   $("#config-download").href = `${base}/config`;
   $("#config-download").setAttribute("download", `${name}.conf`);
   $("#config-text").textContent = "Chargement…";
@@ -483,6 +544,8 @@ function fillSettings() {
   f.default_dns.value = s.default_dns;
   f.split_presets.value = s.split_presets.join("\n");
   f.nat.checked = s.nat;
+  f.client_isolation.checked = !!s.client_isolation;
+  f.lan_to_clients.checked = !!s.lan_to_clients;
   f.firewall.value = s.firewall;
   f.wan_interface.value = s.wan_interface;
   f.mtu.value = s.mtu;
@@ -500,6 +563,8 @@ $("#settings-form").addEventListener("submit", async (e) => {
     default_dns: f.default_dns.value.trim(),
     split_presets: f.split_presets.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
     nat: f.nat.checked,
+    client_isolation: f.client_isolation.checked,
+    lan_to_clients: f.lan_to_clients.checked,
     firewall: f.firewall.value,
     wan_interface: f.wan_interface.value.trim(),
     mtu: Number(f.mtu.value),

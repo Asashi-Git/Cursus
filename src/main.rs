@@ -65,6 +65,42 @@ enum Cmd {
     User(UserCmd),
 }
 
+/// Advanced WireGuard options of `cursus peer add`.
+#[derive(Args)]
+struct PeerExtra {
+    /// Fixed VPN address (default: first free one)
+    #[arg(long)]
+    ip: Option<String>,
+    /// Public key generated on the device (its private key stays there)
+    #[arg(long)]
+    public_key: Option<String>,
+    #[arg(long)]
+    description: Option<String>,
+    /// Full tunnel that leaves private networks (RFC 1918) local
+    #[arg(long)]
+    exclude_private: bool,
+    /// With --exclude-private: private networks still reached through the VPN
+    #[arg(long)]
+    keep_private: Option<String>,
+    /// Networks behind this client, routed to it (site-to-site), comma-separated
+    #[arg(long)]
+    routes: Option<String>,
+    /// Split tunnel enforced by the server firewall
+    #[arg(long)]
+    restrict: bool,
+    /// PersistentKeepalive for this client (0 = off)
+    #[arg(long)]
+    keepalive: Option<String>,
+    #[arg(long)]
+    mtu: Option<String>,
+    /// Endpoint host for this client only
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Unix time after which the client is disabled
+    #[arg(long)]
+    expires_at: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum UserCmd {
     /// List users
@@ -131,6 +167,7 @@ struct ServeArgs {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once at startup
 enum PeerCmd {
     /// List clients
     List,
@@ -144,6 +181,8 @@ enum PeerCmd {
         dns: Option<String>,
         #[arg(long)]
         no_psk: bool,
+        #[command(flatten)]
+        extra: PeerExtra,
     },
     /// Print a client configuration
     Show { name: String },
@@ -456,18 +495,30 @@ fn peer(path: &Path, cmd: PeerCmd) -> Result<()> {
             split,
             dns,
             no_psk,
+            extra,
         } => {
+            let split_mode = split.is_some();
             let input = web::PeerInput {
                 name: Some(name),
-                mode: Some(if split.is_some() {
+                mode: Some(if split_mode {
                     TunnelMode::Split
                 } else {
                     TunnelMode::Full
                 }),
-                split_networks: split.map(|s| vec![s]),
+                split_networks: split.or(extra.keep_private).map(|s| vec![s]),
                 dns,
                 preshared_key: Some(!no_psk),
                 enabled: Some(true),
+                ip: extra.ip,
+                public_key: extra.public_key,
+                description: extra.description,
+                exclude_private: Some(extra.exclude_private),
+                routed_networks: extra.routes.map(|r| vec![r]),
+                restrict: Some(extra.restrict),
+                keepalive: extra.keepalive,
+                mtu: extra.mtu,
+                endpoint: extra.endpoint,
+                expires_at: extra.expires_at,
             };
             let p = web::new_peer(&st, &input)?;
             st.peers.push(p.clone());

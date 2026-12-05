@@ -207,7 +207,135 @@ pub fn resolve_backend(wanted: &FirewallBackend) -> FirewallBackend {
     }
 }
 
-pub fn nft_ruleset(s: &Settings, wan: &str) -> String {
+/// One forwarding rule, rendered for nftables or iptables.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FwdRule {
+    pub iif: bool,
+    pub oif: bool,
+    pub saddr: Option<String>,
+    pub daddr: Option<String>,
+    pub established: bool,
+    pub accept: bool,
+}
+
+/// Forwarding policy, first match wins:
+/// 1. client isolation, 2. per-client restrictions, 3. clients may go out,
+/// 4. replies come back, 5. LAN -> clients / site networks if allowed.
+pub fn forward_rules(st: &State) -> Vec<FwdRule> {
+    let s = &st.settings;
+    let vpn = s.vpn_cidr.trunc().to_string();
+    let now = crate::state::now();
+    let active: Vec<_> = st.peers.iter().filter(|p| p.active(now)).collect();
+    let mut rules = Vec::new();
+    if s.client_isolation {
+        rules.push(FwdRule {
+            iif: true,
+            oif: true,
+            daddr: Some(vpn.clone()),
+            ..Default::default()
+        });
+    }
+    for p in active
+        .iter()
+        .filter(|p| p.restrict && p.mode == crate::state::TunnelMode::Split)
+    {
+        let src = format!("{}/32", p.ip);
+        let mut allowed = vec![vpn.clone()];
+        allowed.extend(p.split_networks.iter().map(|n| n.trunc().to_string()));
+        for net in allowed {
+            rules.push(FwdRule {
+                iif: true,
+                saddr: Some(src.clone()),
+                daddr: Some(net),
+                accept: true,
+                ..Default::default()
+            });
+        }
+        rules.push(FwdRule {
+            iif: true,
+            saddr: Some(src),
+            ..Default::default()
+        });
+    }
+    rules.push(FwdRule {
+        iif: true,
+        accept: true,
+        ..Default::default()
+    });
+    rules.push(FwdRule {
+        oif: true,
+        established: true,
+        accept: true,
+        ..Default::default()
+    });
+    if s.lan_to_clients {
+        rules.push(FwdRule {
+            oif: true,
+            accept: true,
+            ..Default::default()
+        });
+    } else {
+        for net in active.iter().flat_map(|p| p.routed_networks.iter()) {
+            rules.push(FwdRule {
+                oif: true,
+                daddr: Some(net.trunc().to_string()),
+                accept: true,
+                ..Default::default()
+            });
+        }
+    }
+    rules
+}
+
+fn nft_rule(r: &FwdRule, wg: &str) -> String {
+    let mut parts = Vec::new();
+    if r.iif {
+        parts.push(format!("iifname \"{wg}\""));
+    }
+    if r.oif {
+        parts.push(format!("oifname \"{wg}\""));
+    }
+    if let Some(a) = &r.saddr {
+        parts.push(format!("ip saddr {a}"));
+    }
+    if let Some(a) = &r.daddr {
+        parts.push(format!("ip daddr {a}"));
+    }
+    if r.established {
+        parts.push("ct state established,related".into());
+    }
+    parts.push(if r.accept { "accept" } else { "drop" }.into());
+    parts.join(" ")
+}
+
+fn iptables_rule(r: &FwdRule, wg: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    if r.iif {
+        v.extend(["-i".into(), wg.into()]);
+    }
+    if r.oif {
+        v.extend(["-o".into(), wg.into()]);
+    }
+    if let Some(a) = &r.saddr {
+        v.extend(["-s".into(), a.clone()]);
+    }
+    if let Some(a) = &r.daddr {
+        v.extend(["-d".into(), a.clone()]);
+    }
+    if r.established {
+        v.extend([
+            "-m".into(),
+            "conntrack".into(),
+            "--ctstate".into(),
+            "RELATED,ESTABLISHED".into(),
+        ]);
+    }
+    v.extend(["-j".into(), if r.accept { "ACCEPT" } else { "DROP" }.into()]);
+    v
+}
+
+pub fn nft_ruleset(st: &State, wan: &str) -> String {
+    let s = &st.settings;
     let wg = &s.interface;
     let mut r = String::new();
     // Create-then-delete makes the reload atomic and idempotent.
@@ -218,10 +346,10 @@ pub fn nft_ruleset(s: &Settings, wan: &str) -> String {
     r.push_str(
         "  chain forward {\n    type filter hook forward priority filter - 5; policy accept;\n",
     );
-    r.push_str(&format!("    iifname \"{wg}\" accept\n"));
-    r.push_str(&format!(
-        "    oifname \"{wg}\" ct state established,related accept\n  }}\n"
-    ));
+    for rule in forward_rules(st) {
+        r.push_str(&format!("    {}\n", nft_rule(&rule, wg)));
+    }
+    r.push_str("  }\n");
     if s.nat {
         r.push_str("  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n");
         let out = if wan.is_empty() {
@@ -239,38 +367,20 @@ pub fn nft_ruleset(s: &Settings, wan: &str) -> String {
 }
 
 /// (table, chain, rule args) triples for the iptables backend.
-pub fn iptables_rules(s: &Settings, wan: &str) -> Vec<(&'static str, &'static str, Vec<String>)> {
-    let wg = s.interface.clone();
+pub fn iptables_rules(st: &State, wan: &str) -> Vec<(&'static str, &'static str, Vec<String>)> {
+    let s = &st.settings;
     let port = s.listen_port.to_string();
-    let mut v = vec![
-        (
-            "filter",
-            CHAIN_IN,
-            vec!["-p", "udp", "--dport", &port, "-j", "ACCEPT"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        ),
-        (
-            "filter",
-            CHAIN_FWD,
-            vec!["-i".into(), wg.clone(), "-j".into(), "ACCEPT".into()],
-        ),
-        (
-            "filter",
-            CHAIN_FWD,
-            vec![
-                "-o".into(),
-                wg,
-                "-m".into(),
-                "conntrack".into(),
-                "--ctstate".into(),
-                "RELATED,ESTABLISHED".into(),
-                "-j".into(),
-                "ACCEPT".into(),
-            ],
-        ),
-    ];
+    let mut v = vec![(
+        "filter",
+        CHAIN_IN,
+        vec!["-p", "udp", "--dport", &port, "-j", "ACCEPT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    )];
+    for rule in forward_rules(st) {
+        v.push(("filter", CHAIN_FWD, iptables_rule(&rule, &s.interface)));
+    }
     if s.nat {
         let mut rule = vec!["-s".to_string(), s.vpn_cidr.trunc().to_string()];
         if !wan.is_empty() {
@@ -329,6 +439,7 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
         &["link", "set", "dev", iface, "mtu", &mtu, "up"],
         None,
     )?;
+    sync_site_routes(sys, st)?;
 
     // 3. Firewall.
     let backend = resolve_backend(&s.firewall);
@@ -337,10 +448,10 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
             sys.run(
                 "nft",
                 &["-f", "-"],
-                Some(&nft_ruleset(s, &net.wan_interface)),
+                Some(&nft_ruleset(st, &net.wan_interface)),
             )?;
         }
-        FirewallBackend::Iptables => apply_iptables(sys, s, &net.wan_interface)?,
+        FirewallBackend::Iptables => apply_iptables(sys, st, &net.wan_interface)?,
         FirewallBackend::None => {
             warnings.push("no firewall backend: forwarding rules not managed".into())
         }
@@ -366,7 +477,42 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
     })
 }
 
-fn apply_iptables(sys: &Sys, s: &Settings, wan: &str) -> Result<()> {
+/// Routes to the networks located behind clients (site-to-site). Cursus owns
+/// the `proto static` routes of its interface: stale ones are removed.
+fn sync_site_routes(sys: &Sys, st: &State) -> Result<()> {
+    let iface = st.settings.interface.as_str();
+    let now = crate::state::now();
+    let desired: Vec<String> = st
+        .peers
+        .iter()
+        .filter(|p| p.active(now))
+        .flat_map(|p| p.routed_networks.iter().map(|n| n.trunc().to_string()))
+        .collect();
+    for net in &desired {
+        sys.run(
+            "ip",
+            &[
+                "-4", "route", "replace", net, "dev", iface, "proto", "static",
+            ],
+            None,
+        )?;
+    }
+    if let Ok(out) = sys.query(
+        "ip",
+        &["-4", "route", "show", "dev", iface, "proto", "static"],
+    ) {
+        for stale in out
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|n| !desired.iter().any(|d| d == n))
+        {
+            let _ = sys.run("ip", &["-4", "route", "del", stale, "dev", iface], None);
+        }
+    }
+    Ok(())
+}
+
+fn apply_iptables(sys: &Sys, st: &State, wan: &str) -> Result<()> {
     let hooks = [
         ("filter", CHAIN_IN, "INPUT"),
         ("filter", CHAIN_FWD, "FORWARD"),
@@ -383,7 +529,7 @@ fn apply_iptables(sys: &Sys, s: &Settings, wan: &str) -> Result<()> {
             )?;
         }
     }
-    for (table, chain, rule) in iptables_rules(s, wan) {
+    for (table, chain, rule) in iptables_rules(st, wan) {
         let mut args = vec!["-w", "-t", table, "-A", chain];
         args.extend(rule.iter().map(String::as_str));
         sys.run("iptables", &args, None)?;
@@ -566,22 +712,85 @@ mod tests {
 
     #[test]
     fn routed_mode_never_masquerades() {
-        let s = Settings::default();
+        let s = state_with(Settings::default());
         let nft = nft_ruleset(&s, "eth0");
         assert!(!nft.contains("masquerade"));
         assert!(nft.contains("iifname \"wg0\" accept"));
+        assert!(nft.contains("oifname \"wg0\" ct state established,related accept"));
         assert!(nft.contains("udp dport 51820 accept"));
         assert!(iptables_rules(&s, "eth0")
             .iter()
             .all(|(_, _, r)| !r.contains(&"MASQUERADE".to_string())));
     }
 
+    fn state_with(settings: Settings) -> State {
+        State::new("k".into(), "p".into(), settings)
+    }
+
+    fn rules_text(st: &State) -> Vec<String> {
+        iptables_rules(st, "eth0")
+            .into_iter()
+            .filter(|(_, c, _)| *c == CHAIN_FWD)
+            .map(|(_, _, r)| r.join(" "))
+            .collect()
+    }
+
+    #[test]
+    fn isolation_restriction_and_site_routes_are_ordered() {
+        use crate::state::{Peer, TunnelMode};
+        let mut st = state_with(Settings {
+            client_isolation: true,
+            ..Settings::default()
+        });
+        st.peers.push(Peer {
+            name: "laptop".into(),
+            ip: "10.0.0.2".parse().unwrap(),
+            mode: TunnelMode::Split,
+            split_networks: vec!["192.168.60.0/24".parse().unwrap()],
+            restrict: true,
+            ..Default::default()
+        });
+        st.peers.push(Peer {
+            name: "site-b".into(),
+            ip: "10.0.0.3".parse().unwrap(),
+            routed_networks: vec!["192.168.50.0/24".parse().unwrap()],
+            ..Default::default()
+        });
+        st.peers.push(Peer {
+            name: "off".into(),
+            ip: "10.0.0.4".parse().unwrap(),
+            routed_networks: vec!["192.168.70.0/24".parse().unwrap()],
+            enabled: false,
+            ..Default::default()
+        });
+        let r = rules_text(&st);
+        assert_eq!(
+            r,
+            [
+                "-i wg0 -o wg0 -d 10.0.0.0/24 -j DROP",
+                "-i wg0 -s 10.0.0.2/32 -d 10.0.0.0/24 -j ACCEPT",
+                "-i wg0 -s 10.0.0.2/32 -d 192.168.60.0/24 -j ACCEPT",
+                "-i wg0 -s 10.0.0.2/32 -j DROP",
+                "-i wg0 -j ACCEPT",
+                "-o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                "-o wg0 -d 192.168.50.0/24 -j ACCEPT",
+            ]
+        );
+        let nft = nft_ruleset(&st, "eth0");
+        assert!(nft.contains("iifname \"wg0\" ip saddr 10.0.0.2/32 drop"));
+        assert!(!nft.contains("192.168.70.0"), "disabled peer has no rule");
+
+        st.settings.lan_to_clients = true;
+        let r = rules_text(&st);
+        assert_eq!(r.last().unwrap(), "-o wg0 -j ACCEPT");
+    }
+
     #[test]
     fn nat_mode_masquerades_only_vpn_subnet() {
-        let s = Settings {
+        let s = state_with(Settings {
             nat: true,
             ..Settings::default()
-        };
+        });
         let nft = nft_ruleset(&s, "eth0");
         assert!(nft.contains("oifname \"eth0\" ip saddr 10.0.0.0/24 masquerade"));
         let nat: Vec<_> = iptables_rules(&s, "eth0")

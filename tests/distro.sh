@@ -20,6 +20,10 @@ cursus --state "$ST" peer add alice
 cursus --state "$ST" peer add bob --split 192.168.1.0/24,10.20.0.0/16 --dns ""
 cursus --state "$ST" peer list
 cursus --state "$ST" peer show bob | grep -q "AllowedIPs = 10.0.0.0/24, 192.168.1.0/24, 10.20.0.0/16"
+cursus --state "$ST" peer add site --split 192.168.1.0/24 --routes 192.168.50.0/24 --keepalive 10 --description "Site B"
+cursus --state "$ST" peer show site | grep -q "PersistentKeepalive = 10"
+cursus --state "$ST" peer add laptop --exclude-private --keep-private 192.168.1.0/24
+cursus --state "$ST" peer show laptop | grep -q "11.0.0.0/8"
 cursus --state "$ST" peer remove alice
 cursus --state "$ST" apply --dry-run
 cursus --state "$ST" doctor

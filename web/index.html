@@ -155,6 +155,20 @@
                 peuvent cibler chaque client. Nécessite une route statique sur votre routeur.</p>
             </div>
           </div>
+          <div class="span-2 toggle-row">
+            <label class="switch"><input type="checkbox" name="client_isolation"><span></span></label>
+            <div>
+              <strong>Isoler les clients entre eux</strong>
+              <p class="muted">Les clients VPN ne peuvent plus se joindre les uns les autres (ils gardent l'accès au serveur et aux réseaux autorisés).</p>
+            </div>
+          </div>
+          <div class="span-2 toggle-row">
+            <label class="switch"><input type="checkbox" name="lan_to_clients"><span></span></label>
+            <div>
+              <strong>Autoriser le LAN à joindre les clients</strong>
+              <p class="muted">Les machines du réseau local peuvent ouvrir des connexions vers les clients VPN (mode routé). Désactivé : seules les réponses passent, plus le trafic vers les réseaux de site.</p>
+            </div>
+          </div>
           <details class="span-2">
             <summary>Options avancées</summary>
             <div class="form-grid inner">
@@ -222,14 +236,35 @@
         <label><input type="radio" name="mode" value="full" checked><span>Complet<small>Tout le trafic passe par le VPN</small></span></label>
         <label><input type="radio" name="mode" value="split"><span>Partiel<small>Seulement les réseaux choisis</small></span></label>
       </fieldset>
+      <label class="check full-only"><input type="checkbox" name="exclude_private">
+        Laisser les réseaux locaux hors du tunnel <span class="muted">(imprimante, box… restent accessibles)</span></label>
       <div id="split-box" class="hidden">
-        <p class="label">Réseaux</p>
+        <p class="label" id="split-label">Réseaux</p>
         <div id="preset-chips" class="chips"></div>
         <label>Autres réseaux (séparés par des virgules)<input name="custom_networks" class="mono" placeholder="10.20.0.0/16"></label>
       </div>
-      <label>DNS (vide = aucun)<input name="dns" class="mono"></label>
+      <label class="check split-only"><input type="checkbox" name="restrict">
+        Imposer ces réseaux côté serveur <span class="muted">(le reste est bloqué, même si le .conf est modifié)</span></label>
+      <label>DNS et domaines de recherche (vide = aucun)<input name="dns" class="mono" placeholder="192.168.0.254, maison.lan"></label>
       <label class="check"><input type="checkbox" name="preshared_key" checked> Clé pré-partagée (recommandé)</label>
       <label class="check edit-only"><input type="checkbox" name="enabled" checked> Client actif</label>
+      <details class="advanced">
+        <summary>Options avancées WireGuard</summary>
+        <div class="form-grid inner">
+          <label class="span-2">Description<input name="description" maxlength="200" placeholder="Téléphone de Marc"></label>
+          <label>IP fixe dans le VPN (vide = automatique)<input name="ip" class="mono" placeholder="10.0.0.50"></label>
+          <label>Expire le (vide = jamais)<input name="expires_at" type="date"></label>
+          <label class="span-2">Réseaux derrière ce client (site à site)
+            <input name="routed_networks" class="mono" placeholder="192.168.50.0/24">
+            <span class="hint">Ce client est un routeur : le serveur lui envoie le trafic de ces réseaux.</span></label>
+          <label class="span-2">Clé publique générée sur l'appareil (optionnel)
+            <input name="public_key" class="mono" placeholder="44 caractères base64" autocomplete="off">
+            <span class="hint">La clé privée ne quitte jamais l'appareil ; le fichier .conf contiendra un emplacement à compléter.</span></label>
+          <label>Keepalive en secondes (vide = serveur, 0 = off)<input name="keepalive" type="number" min="0" max="3600"></label>
+          <label>MTU (vide = serveur)<input name="mtu" type="number" min="1280" max="9000"></label>
+          <label class="span-2">Point d'accès pour ce client (vide = serveur)<input name="endpoint" class="mono" placeholder="192.168.60.121"></label>
+        </div>
+      </details>
       <p id="client-error" class="form-error" role="alert"></p>
       <footer class="modal-foot">
         <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
@@ -245,7 +280,9 @@
       <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
     </header>
     <div class="config-body">
-      <div class="qr"><img id="config-qr" alt="QR code de configuration" width="280" height="280"></div>
+      <div class="qr" id="config-qr-box"><img id="config-qr" alt="QR code de configuration" width="280" height="280"></div>
+      <div class="callout hidden" id="config-nokey">La clé privée de ce client a été générée sur l'appareil :
+        pas de QR code. Complétez la ligne <code>PrivateKey</code> sur l'appareil lui-même.</div>
       <div class="config-side">
         <p class="muted">Scannez avec l'application WireGuard (mobile) ou téléchargez le fichier.
           Il contient la clé privée du client : ne le partagez pas.</p>

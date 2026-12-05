@@ -524,8 +524,18 @@ struct PeerView {
     split_networks: Vec<String>,
     dns: String,
     enabled: bool,
+    expired: bool,
     has_psk: bool,
+    has_private_key: bool,
     created_at: u64,
+    description: String,
+    exclude_private: bool,
+    routed_networks: Vec<String>,
+    restrict: bool,
+    keepalive: Option<u16>,
+    mtu: Option<u16>,
+    endpoint_override: Option<String>,
+    expires_at: Option<u64>,
     online: bool,
     latest_handshake: u64,
     rx_bytes: u64,
@@ -544,9 +554,19 @@ fn peer_view(p: &Peer, stats: &std::collections::HashMap<String, wg::PeerStats>)
         split_networks: p.split_networks.iter().map(|n| n.to_string()).collect(),
         dns: p.dns.clone(),
         enabled: p.enabled,
+        expired: p.expired(now),
         has_psk: p.preshared_key.is_some(),
+        has_private_key: p.has_private_key(),
         created_at: p.created_at,
-        online: p.enabled
+        description: p.description.clone(),
+        exclude_private: p.exclude_private,
+        routed_networks: p.routed_networks.iter().map(|n| n.to_string()).collect(),
+        restrict: p.restrict,
+        keepalive: p.keepalive,
+        mtu: p.mtu,
+        endpoint_override: p.endpoint.clone(),
+        expires_at: p.expires_at,
+        online: p.active(now)
             && s.latest_handshake > 0
             && now.saturating_sub(s.latest_handshake) < ONLINE_WINDOW,
         latest_handshake: s.latest_handshake,
@@ -632,7 +652,9 @@ fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "client not found")
 }
 
-#[derive(Deserialize)]
+/// Client fields sent by the UI/CLI. `None` = unchanged. For the optional
+/// numeric/text overrides an empty string resets to the server default.
+#[derive(Deserialize, Default)]
 pub struct PeerInput {
     pub name: Option<String>,
     pub mode: Option<TunnelMode>,
@@ -640,6 +662,153 @@ pub struct PeerInput {
     pub dns: Option<String>,
     pub preshared_key: Option<bool>,
     pub enabled: Option<bool>,
+    /// Fixed VPN address (empty = first free one).
+    pub ip: Option<String>,
+    /// Public key generated on the device (empty = generate a key pair).
+    pub public_key: Option<String>,
+    pub description: Option<String>,
+    pub exclude_private: Option<bool>,
+    pub routed_networks: Option<Vec<String>>,
+    pub restrict: Option<bool>,
+    pub keepalive: Option<String>,
+    pub mtu: Option<String>,
+    pub endpoint: Option<String>,
+    /// Unix time, empty = never.
+    pub expires_at: Option<String>,
+}
+
+fn opt_number<T: std::str::FromStr>(raw: &str, what: &str) -> Result<Option<T>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse()
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("invalid {what}: {raw:?}"))
+}
+
+fn validate_host(host: &str) -> Result<String> {
+    let h = host.trim();
+    if h.is_empty()
+        || h.len() > 253
+        || !h
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+    {
+        bail!("invalid endpoint host {h:?}");
+    }
+    Ok(h.to_string())
+}
+
+fn overlaps(a: &Ipv4Net, b: &Ipv4Net) -> bool {
+    a.contains(b) || b.contains(a)
+}
+
+/// Apply user input to `p`, validating it against the rest of the state.
+pub fn apply_peer_input(st: &State, p: &mut Peer, input: &PeerInput) -> Result<()> {
+    let s = &st.settings;
+    let others = || st.peers.iter().filter(|o| o.name != p.name);
+    if let Some(mode) = input.mode {
+        p.mode = mode;
+    }
+    if let Some(nets) = &input.split_networks {
+        p.split_networks = parse_networks(nets)?;
+    }
+    if p.mode == TunnelMode::Split && p.split_networks.is_empty() {
+        bail!("split tunnel needs at least one network");
+    }
+    if let Some(v) = input.exclude_private {
+        p.exclude_private = v;
+    }
+    if let Some(v) = input.restrict {
+        p.restrict = v;
+    }
+    if let Some(dns) = &input.dns {
+        p.dns = validate_dns(dns)?;
+    }
+    if let Some(v) = input.enabled {
+        p.enabled = v;
+    }
+    if let Some(psk) = input.preshared_key {
+        match (psk, p.preshared_key.is_some()) {
+            (true, false) => p.preshared_key = Some(wg::generate_psk()),
+            (false, true) => p.preshared_key = None,
+            _ => {}
+        }
+    }
+    if let Some(ip) = input.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let ip: std::net::Ipv4Addr = ip.parse().with_context(|| format!("invalid IP {ip:?}"))?;
+        if !s.vpn_cidr.hosts().any(|h| h == ip) || ip == s.server_ip() {
+            bail!(
+                "{ip} is not a free client address of {}",
+                s.vpn_cidr.trunc()
+            );
+        }
+        if let Some(o) = others().find(|o| o.ip == ip) {
+            bail!("{ip} is already used by {}", o.name);
+        }
+        p.ip = ip;
+    }
+    if let Some(key) = input
+        .public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let key = wg::validate_public_key(key)?;
+        if key == st.server_public_key || others().any(|o| o.public_key == key) {
+            bail!("this public key is already used");
+        }
+        if key != p.public_key {
+            p.public_key = key;
+            p.private_key.clear(); // the device keeps its own private key
+        }
+    }
+    if let Some(d) = &input.description {
+        let d: String = d.chars().filter(|c| !c.is_control()).collect();
+        if d.chars().count() > 200 {
+            bail!("description too long (200 characters max)");
+        }
+        p.description = d.trim().to_string();
+    }
+    if let Some(nets) = &input.routed_networks {
+        let nets = parse_networks(nets)?;
+        for n in &nets {
+            if n.prefix_len() == 0 {
+                bail!("0.0.0.0/0 cannot be routed to a client; use a full tunnel instead");
+            }
+            if overlaps(n, &s.vpn_cidr) {
+                bail!("{n} overlaps the VPN network");
+            }
+            if let Some(o) = others().find(|o| o.routed_networks.iter().any(|x| overlaps(x, n))) {
+                bail!("{n} is already routed to {}", o.name);
+            }
+        }
+        p.routed_networks = nets;
+    }
+    if let Some(k) = &input.keepalive {
+        p.keepalive = opt_number::<u16>(k, "keepalive")?;
+        if p.keepalive.is_some_and(|k| k > 3600) {
+            bail!("keepalive must be between 0 and 3600 seconds");
+        }
+    }
+    if let Some(m) = &input.mtu {
+        p.mtu = opt_number::<u16>(m, "MTU")?;
+        if p.mtu.is_some_and(|m| !(1280..=9000).contains(&m)) {
+            bail!("MTU must be between 1280 and 9000");
+        }
+    }
+    if let Some(e) = &input.endpoint {
+        p.endpoint = if e.trim().is_empty() {
+            None
+        } else {
+            Some(validate_host(e)?)
+        };
+    }
+    if let Some(t) = &input.expires_at {
+        p.expires_at = opt_number::<u64>(t, "expiry date")?;
+    }
+    Ok(())
 }
 
 pub fn parse_networks(list: &[String]) -> Result<Vec<Ipv4Net>> {
@@ -661,6 +830,7 @@ pub fn parse_networks(list: &[String]) -> Result<Vec<Ipv4Net>> {
     Ok(out)
 }
 
+/// DNS servers (IP addresses) and search domains, as wg-quick accepts them.
 pub fn validate_dns(dns: &str) -> Result<String> {
     let parts: Vec<&str> = dns
         .split(',')
@@ -668,8 +838,16 @@ pub fn validate_dns(dns: &str) -> Result<String> {
         .filter(|s| !s.is_empty())
         .collect();
     for p in &parts {
-        if p.parse::<IpAddr>().is_err() {
-            bail!("invalid DNS server {p:?}");
+        let domain = p.len() <= 253
+            && p.contains(|c: char| c.is_ascii_alphabetic())
+            && p.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+        if p.parse::<IpAddr>().is_err() && !domain {
+            bail!("invalid DNS server or search domain {p:?}");
         }
     }
     Ok(parts.join(", "))
@@ -682,25 +860,21 @@ pub fn new_peer(st: &State, input: &PeerInput) -> Result<Peer> {
     if st.peer(&name).is_some() {
         bail!("a client named {name:?} already exists");
     }
-    let mode = input.mode.unwrap_or(TunnelMode::Full);
-    let split_networks = parse_networks(input.split_networks.as_deref().unwrap_or_default())?;
-    if mode == TunnelMode::Split && split_networks.is_empty() {
-        bail!("split tunnel needs at least one network");
-    }
-    let dns = validate_dns(input.dns.as_deref().unwrap_or(&st.settings.default_dns))?;
     let kp = wg::generate_keypair();
-    Ok(Peer {
+    let mut p = Peer {
         name,
         ip: st.allocate_ip()?,
         private_key: kp.private,
         public_key: kp.public,
         preshared_key: input.preshared_key.unwrap_or(true).then(wg::generate_psk),
-        mode,
-        split_networks,
-        dns,
-        enabled: input.enabled.unwrap_or(true),
+        mode: input.mode.unwrap_or(TunnelMode::Full),
+        split_networks: Vec::new(),
+        dns: validate_dns(input.dns.as_deref().unwrap_or(&st.settings.default_dns))?,
         created_at: state::now(),
-    })
+        ..Default::default()
+    };
+    apply_peer_input(st, &mut p, input)?;
+    Ok(p)
 }
 
 /// Apply `new` to the host and persist it; roll back the host on failure.
@@ -752,36 +926,14 @@ async fn update_peer(
 ) -> ApiResult<Json<PeerView>> {
     guard(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
+    let mut p = st.peer(&name).cloned().ok_or_else(not_found)?;
+    apply_peer_input(&st, &mut p, &input)?;
     let mut new = st.clone();
-    let p = new.peer_mut(&name).ok_or_else(not_found)?;
-    if let Some(mode) = input.mode {
-        p.mode = mode;
+    if let Some(slot) = new.peer_mut(&name) {
+        *slot = p.clone();
     }
-    if let Some(nets) = &input.split_networks {
-        p.split_networks = parse_networks(nets)?;
-    }
-    if p.mode == TunnelMode::Split && p.split_networks.is_empty() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "split tunnel needs at least one network",
-        ));
-    }
-    if let Some(dns) = &input.dns {
-        p.dns = validate_dns(dns)?;
-    }
-    if let Some(enabled) = input.enabled {
-        p.enabled = enabled;
-    }
-    if let Some(psk) = input.preshared_key {
-        match (psk, p.preshared_key.is_some()) {
-            (true, false) => p.preshared_key = Some(wg::generate_psk()),
-            (false, true) => p.preshared_key = None,
-            _ => {}
-        }
-    }
-    let view = peer_view(p, &Default::default());
     commit(&app, &mut st, new).await?;
-    Ok(Json(view))
+    Ok(Json(peer_view(&p, &Default::default())))
 }
 
 async fn delete_peer(
@@ -856,6 +1008,12 @@ async fn peer_qr(
     guard(&app, &method, &headers).await?;
     let st = app.state.lock().await;
     let p = st.peer(&name).ok_or_else(not_found)?;
+    if !p.has_private_key() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no QR code: the private key of this client stays on its device",
+        ));
+    }
     let conf = wg::render_client_conf(&st, p);
     let svg = qrcode::QrCode::new(conf.as_bytes())
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -867,7 +1025,7 @@ async fn peer_qr(
 
 // --- Handlers: settings ---------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct SettingsInput {
     endpoint: Option<String>,
     listen_port: Option<u16>,
@@ -879,6 +1037,8 @@ struct SettingsInput {
     split_presets: Option<Vec<String>>,
     mtu: Option<u16>,
     keepalive: Option<u16>,
+    client_isolation: Option<bool>,
+    lan_to_clients: Option<bool>,
 }
 
 async fn get_settings(
@@ -966,12 +1126,44 @@ fn apply_settings(st: &mut State, i: SettingsInput) -> Result<()> {
     if let Some(k) = i.keepalive {
         s.keepalive = k;
     }
+    if let Some(v) = i.client_isolation {
+        s.client_isolation = v;
+    }
+    if let Some(v) = i.lan_to_clients {
+        s.lan_to_clients = v;
+    }
     Ok(())
 }
 
 // --- Handlers: updates ---------------------------------------------------------------------
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+/// Remove clients from the interface as soon as they expire.
+async fn expiry_enforcer(app: Shared) {
+    let mut last = state::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let now = state::now();
+        let st = app.state.lock().await;
+        let expired: Vec<String> = st
+            .peers
+            .iter()
+            .filter(|p| p.enabled && p.expires_at.is_some_and(|t| t > last && t <= now))
+            .map(|p| p.name.clone())
+            .collect();
+        if !expired.is_empty() {
+            match tokio::task::block_in_place(|| system::apply(&app.sys, &st)) {
+                Ok(r) => {
+                    tracing::info!(clients = ?expired, "expired clients disabled");
+                    *app.last_report.lock().await = Some(r);
+                }
+                Err(e) => tracing::error!("cannot disable expired clients: {e:#}"),
+            }
+        }
+        last = now;
+    }
+}
 
 async fn update_checker(app: Shared) {
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1114,6 +1306,9 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
     });
     if update::checks_enabled() {
         tokio::spawn(update_checker(app.clone()));
+    }
+    if app.apply_enabled {
+        tokio::spawn(expiry_enforcer(app.clone()));
     }
     let router = router(app);
     let mut servers = tokio::task::JoinSet::new();
@@ -1293,19 +1488,138 @@ mod tests {
         );
         assert_eq!(validate_dns("").unwrap(), "");
         assert!(validate_dns("1.1.1.1; rm -rf /").is_err());
+        assert_eq!(
+            validate_dns("192.168.0.254, home.lan").unwrap(),
+            "192.168.0.254, home.lan"
+        );
+        assert!(validate_dns("bad..domain").is_err());
+        assert!(validate_dns("-x.lan").is_err());
+    }
+
+    fn st() -> State {
+        let kp = wg::generate_keypair();
+        State::new(kp.private, kp.public, state::Settings::default())
+    }
+
+    fn named(name: &str) -> PeerInput {
+        PeerInput {
+            name: Some(name.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn advanced_peer_options_are_validated() {
+        let mut s = st();
+        // Fixed IP, device key, overrides
+        let device = wg::generate_keypair();
+        let p = new_peer(
+            &s,
+            &PeerInput {
+                ip: Some("10.0.0.50".into()),
+                public_key: Some(device.public.clone()),
+                keepalive: Some("0".into()),
+                mtu: Some("1380".into()),
+                endpoint: Some("192.168.60.121".into()),
+                expires_at: Some("4102444800".into()),
+                description: Some("Téléphone\nde Marc".into()),
+                ..named("phone")
+            },
+        )
+        .unwrap();
+        assert_eq!(p.ip.to_string(), "10.0.0.50");
+        assert_eq!(p.public_key, device.public);
+        assert!(!p.has_private_key());
+        assert_eq!((p.keepalive, p.mtu), (Some(0), Some(1380)));
+        assert_eq!(p.description, "Téléphonede Marc");
+        s.peers.push(p);
+
+        fn bad_on(s: &State, input: PeerInput) -> bool {
+            new_peer(s, &input).is_err()
+        }
+        let bad = |input: PeerInput| bad_on(&s, input);
+        assert!(
+            bad(PeerInput {
+                ip: Some("10.0.0.50".into()),
+                ..named("a")
+            }),
+            "IP taken"
+        );
+        assert!(
+            bad(PeerInput {
+                ip: Some("10.0.0.1".into()),
+                ..named("a")
+            }),
+            "server IP"
+        );
+        assert!(
+            bad(PeerInput {
+                ip: Some("10.9.0.2".into()),
+                ..named("a")
+            }),
+            "outside VPN"
+        );
+        assert!(bad(PeerInput {
+            public_key: Some(device.public.clone()),
+            ..named("a")
+        }));
+        assert!(bad(PeerInput {
+            public_key: Some("abc".into()),
+            ..named("a")
+        }));
+        assert!(bad(PeerInput {
+            mtu: Some("100".into()),
+            ..named("a")
+        }));
+        assert!(bad(PeerInput {
+            keepalive: Some("x".into()),
+            ..named("a")
+        }));
+        assert!(bad(PeerInput {
+            endpoint: Some("a b".into()),
+            ..named("a")
+        }));
+
+        // Site-to-site networks: no overlap with the VPN or another site
+        let site = new_peer(
+            &s,
+            &PeerInput {
+                routed_networks: Some(vec!["192.168.50.0/24".into()]),
+                ..named("site-b")
+            },
+        )
+        .unwrap();
+        s.peers.push(site);
+        let routed = |n: &str| PeerInput {
+            routed_networks: Some(vec![n.into()]),
+            ..named("site-c")
+        };
+        assert!(bad_on(&s, routed("192.168.50.128/25")), "overlaps site-b");
+        assert!(bad_on(&s, routed("10.0.0.0/16")), "overlaps VPN");
+        assert!(bad_on(&s, routed("0.0.0.0/0")));
+        assert!(new_peer(&s, &routed("192.168.51.0/24")).is_ok());
+
+        // Empty override resets to the server default
+        let mut p = s.peer("phone").unwrap().clone();
+        apply_peer_input(
+            &s,
+            &mut p,
+            &PeerInput {
+                mtu: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.mtu, None);
     }
 
     #[test]
     fn new_peer_rules() {
-        let kp = wg::generate_keypair();
-        let mut st = State::new(kp.private, kp.public, state::Settings::default());
+        let mut st = st();
         let mut input = PeerInput {
-            name: Some("marc".into()),
             mode: Some(TunnelMode::Split),
             split_networks: Some(vec![]),
-            dns: None,
-            preshared_key: None,
-            enabled: None,
+            ..named("marc")
         };
         assert!(new_peer(&st, &input).is_err(), "split without networks");
         input.split_networks = Some(vec!["192.168.40.0/24".into()]);
@@ -1319,28 +1633,15 @@ mod tests {
 
     #[test]
     fn settings_refuse_cidr_that_drops_clients() {
-        let kp = wg::generate_keypair();
-        let mut st = State::new(kp.private, kp.public, state::Settings::default());
+        let mut st = st();
         let input = PeerInput {
-            name: Some("a".into()),
-            mode: None,
-            split_networks: None,
-            dns: None,
             preshared_key: Some(false),
-            enabled: None,
+            ..named("a")
         };
         st.peers.push(new_peer(&st, &input).unwrap());
         let change = |c: &str| SettingsInput {
-            endpoint: None,
-            listen_port: None,
             vpn_cidr: Some(c.into()),
-            nat: None,
-            firewall: None,
-            wan_interface: None,
-            default_dns: None,
-            split_presets: None,
-            mtu: None,
-            keepalive: None,
+            ..Default::default()
         };
         assert!(apply_settings(&mut st.clone(), change("10.8.0.0/24")).is_err());
         assert!(apply_settings(&mut st, change("10.0.0.0/16")).is_ok());

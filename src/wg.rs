@@ -54,31 +54,48 @@ pub fn render_server_conf(st: &State) -> String {
     let _ = writeln!(out, "[Interface]");
     let _ = writeln!(out, "PrivateKey = {}", st.server_private_key);
     let _ = writeln!(out, "ListenPort = {}", st.settings.listen_port);
-    for p in st.peers.iter().filter(|p| p.enabled) {
+    let now = crate::state::now();
+    for p in st.peers.iter().filter(|p| p.active(now)) {
         let _ = writeln!(out, "\n# {}", p.name);
         let _ = writeln!(out, "[Peer]");
         let _ = writeln!(out, "PublicKey = {}", p.public_key);
         if let Some(psk) = &p.preshared_key {
             let _ = writeln!(out, "PresharedKey = {psk}");
         }
-        let _ = writeln!(out, "AllowedIPs = {}/32", p.ip);
+        let mut allowed = vec![format!("{}/32", p.ip)];
+        allowed.extend(p.routed_networks.iter().map(|n| n.trunc().to_string()));
+        let _ = writeln!(out, "AllowedIPs = {}", allowed.join(", "));
     }
     out
 }
+
+pub const PRIVATE_KEY_PLACEHOLDER: &str = "REPLACE_WITH_THE_PRIVATE_KEY_OF_THIS_DEVICE";
 
 /// wg-quick compatible client configuration (import into any WireGuard app).
 pub fn render_client_conf(st: &State, p: &Peer) -> String {
     let s = &st.settings;
     let mut out = String::new();
     let _ = writeln!(out, "# Cursus client: {}", p.name);
+    if !p.description.trim().is_empty() {
+        let _ = writeln!(out, "# {}", p.description.trim().replace('\n', " "));
+    }
     let _ = writeln!(out, "[Interface]");
-    let _ = writeln!(out, "PrivateKey = {}", p.private_key);
+    if p.has_private_key() {
+        let _ = writeln!(out, "PrivateKey = {}", p.private_key);
+    } else {
+        let _ = writeln!(
+            out,
+            "# The key pair was generated on the device: put its private key here."
+        );
+        let _ = writeln!(out, "PrivateKey = {PRIVATE_KEY_PLACEHOLDER}");
+    }
     let _ = writeln!(out, "Address = {}/32", p.ip);
     if !p.dns.trim().is_empty() {
         let _ = writeln!(out, "DNS = {}", p.dns.trim());
     }
-    if s.mtu > 0 {
-        let _ = writeln!(out, "MTU = {}", s.mtu);
+    let mtu = p.mtu.unwrap_or(s.mtu);
+    if mtu > 0 {
+        let _ = writeln!(out, "MTU = {mtu}");
     }
     let _ = writeln!(out, "\n[Peer]");
     let _ = writeln!(out, "PublicKey = {}", st.server_public_key);
@@ -86,15 +103,26 @@ pub fn render_client_conf(st: &State, p: &Peer) -> String {
         let _ = writeln!(out, "PresharedKey = {psk}");
     }
     let _ = writeln!(out, "AllowedIPs = {}", p.client_allowed_ips(&s.vpn_cidr));
-    let _ = writeln!(
-        out,
-        "Endpoint = {}",
-        format_endpoint(&s.endpoint, s.listen_port)
-    );
-    if s.keepalive > 0 {
-        let _ = writeln!(out, "PersistentKeepalive = {}", s.keepalive);
+    let host = p
+        .endpoint
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or(&s.endpoint);
+    let _ = writeln!(out, "Endpoint = {}", format_endpoint(host, s.listen_port));
+    let keepalive = p.keepalive.unwrap_or(s.keepalive);
+    if keepalive > 0 {
+        let _ = writeln!(out, "PersistentKeepalive = {keepalive}");
     }
     out
+}
+
+/// A WireGuard public key: base64 of 32 bytes.
+pub fn validate_public_key(key: &str) -> anyhow::Result<String> {
+    let key = key.trim();
+    match B64.decode(key) {
+        Ok(raw) if raw.len() == 32 => Ok(key.to_string()),
+        _ => anyhow::bail!("invalid WireGuard public key (expected 44 base64 characters)"),
+    }
 }
 
 fn format_endpoint(host: &str, port: u16) -> String {
@@ -155,10 +183,45 @@ mod tests {
             mode: TunnelMode::Split,
             split_networks: vec!["192.168.40.0/24".parse().unwrap()],
             dns: "192.168.0.254".into(),
-            enabled: true,
-            created_at: 0,
+            ..Default::default()
         });
         st
+    }
+
+    #[test]
+    fn per_client_overrides_and_site_networks() {
+        let mut st = sample();
+        let p = &mut st.peers[0];
+        p.routed_networks = vec!["192.168.50.0/24".parse().unwrap()];
+        p.keepalive = Some(0);
+        p.mtu = Some(1380);
+        p.endpoint = Some("192.168.60.121".into());
+        p.description = "Routeur du site B".into();
+        let server = render_server_conf(&st);
+        assert!(server.contains("AllowedIPs = 10.0.0.2/32, 192.168.50.0/24"));
+        let client = render_client_conf(&st, &st.peers[0]);
+        assert!(client.contains("MTU = 1380"));
+        assert!(
+            !client.contains("PersistentKeepalive"),
+            "keepalive 0 = disabled"
+        );
+        assert!(client.contains("Endpoint = 192.168.60.121:51820"));
+        assert!(client.contains("# Routeur du site B"));
+    }
+
+    #[test]
+    fn device_generated_keys_and_expiry() {
+        let mut st = sample();
+        st.peers[0].private_key.clear();
+        let client = render_client_conf(&st, &st.peers[0]);
+        assert!(client.contains(PRIVATE_KEY_PLACEHOLDER));
+        st.peers[0].expires_at = Some(1);
+        assert!(
+            !render_server_conf(&st).contains("[Peer]"),
+            "expired peer removed"
+        );
+        assert!(validate_public_key(&generate_keypair().public).is_ok());
+        assert!(validate_public_key("not-a-key").is_err());
     }
 
     #[test]

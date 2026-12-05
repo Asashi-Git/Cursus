@@ -41,6 +41,12 @@ pub struct Settings {
     pub split_presets: Vec<Ipv4Net>,
     pub mtu: u16,
     pub keepalive: u16,
+    /// Block traffic between VPN clients.
+    #[serde(default)]
+    pub client_isolation: bool,
+    /// Let LAN hosts open connections to VPN clients (routed mode).
+    #[serde(default)]
+    pub lan_to_clients: bool,
 }
 
 impl Default for Settings {
@@ -57,6 +63,8 @@ impl Default for Settings {
             split_presets: vec!["192.168.0.0/24".parse().unwrap()],
             mtu: 1420,
             keepalive: 25,
+            client_isolation: false,
+            lan_to_clients: false,
         }
     }
 }
@@ -93,33 +101,135 @@ pub enum TunnelMode {
 pub struct Peer {
     pub name: String,
     pub ip: Ipv4Addr,
+    /// Empty when the client generated its own key pair and only gave us
+    /// its public key (the private key never leaves the device).
     pub private_key: String,
     pub public_key: String,
     pub preshared_key: Option<String>,
     pub mode: TunnelMode,
-    /// Networks routed through the tunnel in split mode.
+    /// Split mode: networks reached through the tunnel. Full mode with
+    /// `exclude_private`: private networks still reached through the tunnel.
     pub split_networks: Vec<Ipv4Net>,
-    /// Empty = no DNS line in the client config.
+    /// Comma-separated DNS servers and search domains; empty = no DNS line.
     pub dns: String,
     pub enabled: bool,
     pub created_at: u64,
+    #[serde(default)]
+    pub description: String,
+    /// Full tunnel that leaves private (RFC 1918) networks local to the client.
+    #[serde(default)]
+    pub exclude_private: bool,
+    /// Networks located behind this client (site-to-site): routed by the
+    /// server to this peer.
+    #[serde(default)]
+    pub routed_networks: Vec<Ipv4Net>,
+    /// Server-side enforcement: in split mode the client may only reach its
+    /// networks, whatever its configuration file says.
+    #[serde(default)]
+    pub restrict: bool,
+    #[serde(default)]
+    pub keepalive: Option<u16>,
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    /// Endpoint host for this client only (e.g. the LAN address).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Unix time after which the client is disabled.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+/// RFC 1918 networks, excluded from a full tunnel with `exclude_private`.
+pub const PRIVATE_NETS: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+
+impl Default for Peer {
+    fn default() -> Self {
+        Peer {
+            name: String::new(),
+            ip: Ipv4Addr::UNSPECIFIED,
+            private_key: String::new(),
+            public_key: String::new(),
+            preshared_key: None,
+            mode: TunnelMode::Full,
+            split_networks: Vec::new(),
+            dns: String::new(),
+            enabled: true,
+            created_at: 0,
+            description: String::new(),
+            exclude_private: false,
+            routed_networks: Vec::new(),
+            restrict: false,
+            keepalive: None,
+            mtu: None,
+            endpoint: None,
+            expires_at: None,
+        }
+    }
 }
 
 impl Peer {
+    pub fn expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|t| t <= now)
+    }
+
+    /// Present in the server configuration right now.
+    pub fn active(&self, now: u64) -> bool {
+        self.enabled && !self.expired(now)
+    }
+
+    pub fn has_private_key(&self) -> bool {
+        !self.private_key.is_empty()
+    }
+
     pub fn client_allowed_ips(&self, vpn: &Ipv4Net) -> String {
-        match self.mode {
-            TunnelMode::Full => "0.0.0.0/0, ::/0".into(),
-            TunnelMode::Split => {
-                let mut nets: Vec<String> = vec![vpn.trunc().to_string()];
-                for n in &self.split_networks {
-                    let s = n.trunc().to_string();
-                    if !nets.contains(&s) {
-                        nets.push(s);
-                    }
-                }
-                nets.join(", ")
+        let mut nets: Vec<Ipv4Net> = match (self.mode, self.exclude_private) {
+            (TunnelMode::Full, false) => return "0.0.0.0/0, ::/0".into(),
+            (TunnelMode::Full, true) => {
+                let private: Vec<Ipv4Net> =
+                    PRIVATE_NETS.iter().map(|n| n.parse().unwrap()).collect();
+                subtract("0.0.0.0/0".parse().unwrap(), &private)
+            }
+            (TunnelMode::Split, _) => Vec::new(),
+        };
+        let mut wanted = vec![vpn.trunc()];
+        wanted.extend(self.split_networks.iter().map(|n| n.trunc()));
+        for n in wanted {
+            if !nets.iter().any(|x| x.contains(&n)) {
+                nets.push(n);
             }
         }
+        let mut out: Vec<String> = nets.iter().map(|n| n.to_string()).collect();
+        if self.mode == TunnelMode::Full {
+            out.push("::/0".into());
+        }
+        out.join(", ")
+    }
+}
+
+/// `net` minus every network of `excluded`, as a list of CIDR blocks.
+pub fn subtract(net: Ipv4Net, excluded: &[Ipv4Net]) -> Vec<Ipv4Net> {
+    let mut parts = vec![net];
+    for ex in excluded {
+        let mut next = Vec::new();
+        for p in parts {
+            next.extend(subtract_one(p, ex));
+        }
+        parts = next;
+    }
+    parts
+}
+
+fn subtract_one(net: Ipv4Net, ex: &Ipv4Net) -> Vec<Ipv4Net> {
+    if ex.contains(&net) {
+        return Vec::new();
+    }
+    if !net.contains(ex) {
+        return vec![net];
+    }
+    // `ex` is strictly inside `net`: split in halves and recurse.
+    match net.subnets(net.prefix_len() + 1) {
+        Ok(halves) => halves.flat_map(|h| subtract_one(h, ex)).collect(),
+        Err(_) => vec![net],
     }
 }
 
@@ -281,15 +391,58 @@ mod tests {
         Peer {
             name: name.into(),
             ip: ip.parse().unwrap(),
-            private_key: String::new(),
-            public_key: String::new(),
-            preshared_key: None,
-            mode: TunnelMode::Full,
-            split_networks: vec![],
-            dns: String::new(),
-            enabled: true,
-            created_at: 0,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn subtract_splits_around_excluded_networks() {
+        let all: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+        let private: Vec<Ipv4Net> = PRIVATE_NETS.iter().map(|n| n.parse().unwrap()).collect();
+        let parts = subtract(all, &private);
+        // No part overlaps a private network, and the address space adds up.
+        for p in &parts {
+            for x in &private {
+                assert!(!p.contains(x) && !x.contains(p), "{p} overlaps {x}");
+            }
+        }
+        let total: u64 = parts.iter().map(|p| 1u64 << (32 - p.prefix_len())).sum();
+        let private_total: u64 = private.iter().map(|p| 1u64 << (32 - p.prefix_len())).sum();
+        assert_eq!(total + private_total, 1u64 << 32);
+        assert!(parts.contains(&"11.0.0.0/8".parse().unwrap()));
+        assert!(parts.contains(&"192.169.0.0/16".parse().unwrap()));
+    }
+
+    #[test]
+    fn full_tunnel_without_private_networks() {
+        let vpn: Ipv4Net = "10.0.0.0/24".parse().unwrap();
+        let mut p = peer("x", "10.0.0.2");
+        p.exclude_private = true;
+        p.split_networks = vec!["192.168.60.0/24".parse().unwrap()];
+        let allowed = p.client_allowed_ips(&vpn);
+        assert!(!allowed.contains("0.0.0.0/0"));
+        assert!(
+            allowed.contains("10.0.0.0/24"),
+            "VPN subnet kept: {allowed}"
+        );
+        assert!(
+            allowed.contains("192.168.60.0/24"),
+            "home LAN kept: {allowed}"
+        );
+        assert!(!allowed.contains("192.168.0.0/16"));
+        assert!(allowed.contains("8.0.0.0/7"));
+        assert!(allowed.ends_with("::/0"));
+    }
+
+    #[test]
+    fn expiry_disables_peer() {
+        let mut p = peer("x", "10.0.0.2");
+        assert!(p.active(100));
+        p.expires_at = Some(100);
+        assert!(p.expired(100) && !p.active(100));
+        assert!(p.active(99));
+        p.enabled = false;
+        assert!(!p.active(0));
     }
 
     #[test]

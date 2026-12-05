@@ -256,3 +256,15 @@ details summary { cursor: pointer; color: var(--muted); font-weight: 550; }
 #enroll-secret { word-break: break-all; font-size: 14px; color: var(--gold); }
 #enroll-dialog .callout.warn { margin: 0; }
 @media (max-width: 760px) { #enroll-dialog .config-body { grid-template-columns: 1fr; } }
+
+/* Advanced client options */
+.modal { max-height: calc(100vh - 32px); overflow-y: auto; }
+#client-dialog { width: min(640px, calc(100% - 32px)); }
+details.advanced { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; background: var(--bg-2); }
+details.advanced[open] summary { margin-bottom: 4px; }
+.hint { color: var(--muted); font-size: 12px; font-weight: 400; }
+.badges { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 2px; }
+.badges:empty { display: none; }
+.badges .badge { white-space: nowrap; }
+.badge.site { color: #67e8f9; border-color: rgba(103, 232, 249, .35); background: rgba(103, 232, 249, .08); }
+.badge.key { color: var(--muted); }

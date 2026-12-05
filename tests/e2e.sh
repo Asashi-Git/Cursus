@@ -156,6 +156,42 @@ if iptables -t nat -S CURSUS-POSTROUTING | grep -q MASQUERADE; then fail "MASQUE
 conntrack -F >/dev/null 2>&1 || true
 [ "$(seen_by_lan)" = "10.0.0.2" ] || fail "client IP not restored after disabling NAT"
 
+step "Server-side restriction blocks networks outside the client's list"
+# The client still routes 192.168.100.0/24 into the tunnel by itself, but
+# the server must drop it once that network is not in its allowed list.
+"${C[@]}" -f -X PATCH -d '{"mode":"split","split_networks":["192.168.99.0/24"],"restrict":true}' "$API/api/peers/alice" >/dev/null
+iptables -S CURSUS-FORWARD | grep -q -- '-s 10.0.0.2/32 -j DROP' || fail "restriction rule missing"
+conntrack -F >/dev/null 2>&1 || true
+src="$(seen_by_lan)"
+[ -z "$src" ] || fail "restricted client still reaches the LAN ($src)"
+"${C[@]}" -f -X PATCH -d '{"split_networks":["192.168.100.0/24"]}' "$API/api/peers/alice" >/dev/null
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "allowed network blocked by the restriction"
+"${C[@]}" -f -X PATCH -d '{"restrict":false}' "$API/api/peers/alice" >/dev/null
+
+step "Site-to-site: networks behind a client get a route and AllowedIPs"
+"${C[@]}" -f -d '{"name":"site-b","mode":"split","split_networks":["192.168.100.0/24"],"routed_networks":["192.168.200.0/24"]}' \
+  "$API/api/peers" >/dev/null || fail "site client creation failed"
+ip -4 route show 192.168.200.0/24 | grep -q "dev wg0" || fail "no route to the site network"
+wg show wg0 allowed-ips | grep -q "192.168.200.0/24" || fail "site network not in AllowedIPs"
+iptables -S CURSUS-FORWARD | grep -q -- '-o wg0 -d 192.168.200.0/24 -j ACCEPT' || fail "LAN -> site rule missing"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d '{"name":"site-c","routed_networks":["192.168.200.128/25"]}' "$API/api/peers")
+[ "$code" = 400 ] || fail "overlapping site network accepted ($code)"
+"${C[@]}" -f -X DELETE "$API/api/peers/site-b" -o /dev/null
+if ip -4 route show 192.168.200.0/24 | grep -q wg0; then fail "stale site route left behind"; fi
+
+step "Expiry date removes the client from the interface"
+"${C[@]}" -f -X PATCH -d '{"expires_at":"1"}' "$API/api/peers/alice" >/dev/null
+if wg show wg0 peers | grep -qF "$PUB"; then fail "expired client still in wg0"; fi
+"${C[@]}" -f -X PATCH -d '{"expires_at":""}' "$API/api/peers/alice" >/dev/null
+wg show wg0 peers | grep -qF "$PUB" || fail "client not restored after clearing the expiry"
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "client cannot connect after clearing the expiry"
+
+step "Client isolation"
+"${C[@]}" -f -X PUT -d '{"client_isolation":true}' "$API/api/settings" >/dev/null
+iptables -S CURSUS-FORWARD | grep -q -- '-i wg0 -o wg0 -d 10.0.0.0/24 -j DROP' || fail "isolation rule missing"
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "isolation must not block the LAN"
+"${C[@]}" -f -X PUT -d '{"client_isolation":false}' "$API/api/settings" >/dev/null
+
 step "nftables backend renders and loads"
 if command -v nft >/dev/null; then
   "${C[@]}" -f -X PUT -d '{"firewall":"nftables"}' "$API/api/settings" >/dev/null
