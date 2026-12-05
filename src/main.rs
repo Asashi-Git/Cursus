@@ -3,6 +3,7 @@
 mod auth;
 mod state;
 mod system;
+mod update;
 mod web;
 mod wg;
 
@@ -46,6 +47,11 @@ enum Cmd {
     /// Manage clients from the command line
     #[command(subcommand)]
     Peer(PeerCmd),
+    /// Check for a new release and install it (`--check` only reports)
+    Update {
+        #[arg(long)]
+        check: bool,
+    },
     /// Reset the admin password and TOTP secret (lost phone / password)
     ResetAdmin {
         #[arg(long)]
@@ -159,6 +165,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Doctor => doctor(&cli.state),
         Cmd::Peer(p) => peer(&cli.state, p),
+        Cmd::Update { check } => self_update(check),
         Cmd::ResetAdmin { password_stdin } => {
             let mut st = State::load(&cli.state)?;
             let username = st
@@ -394,5 +401,31 @@ fn peer(path: &Path, cmd: PeerCmd) -> Result<()> {
             println!("client {name} removed; run `cursus apply` to enforce it");
         }
     }
+    Ok(())
+}
+
+fn self_update(check_only: bool) -> Result<()> {
+    let info = update::check();
+    if let Some(e) = info.error {
+        bail!("update check failed: {e}");
+    }
+    let latest = info.latest.unwrap_or_default();
+    if !info.available {
+        println!(
+            "cursus {} is up to date (latest release: {latest})",
+            info.current
+        );
+        return Ok(());
+    }
+    println!("new version available: {} -> {latest}", info.current);
+    if check_only {
+        return Ok(());
+    }
+    let exe = update::executable_path()?;
+    let v = update::install_latest(&exe)?;
+    println!("installed cursus {v} at {}", exe.display());
+    println!(
+        "restart the service to use it: systemctl restart cursus (or rc-service cursus restart)"
+    );
     Ok(())
 }

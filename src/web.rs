@@ -3,6 +3,7 @@
 use crate::auth::{self, Sessions};
 use crate::state::{self, Peer, State, TunnelMode};
 use crate::system::{self, ApplyReport, Sys};
+use crate::update::{self, UpdateInfo};
 use crate::wg;
 use anyhow::{bail, Context, Result};
 use axum::extract::{ConnectInfo, Path as UrlPath, Request, State as AxState};
@@ -16,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -34,6 +37,9 @@ pub struct App {
     pub secure_cookie: bool,
     pub apply_enabled: bool,
     pub last_report: Mutex<Option<ApplyReport>>,
+    pub update_info: Mutex<UpdateInfo>,
+    pub updating: AtomicBool,
+    pub exe: PathBuf,
 }
 
 type Shared = Arc<App>;
@@ -94,6 +100,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/peers/{name}/rotate", post(rotate_peer))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/account/password", post(change_password))
+        .route("/api/update", get(get_update).post(run_update))
+        .route("/api/update/check", post(check_update))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
 }
@@ -766,6 +774,105 @@ fn apply_settings(st: &mut State, i: SettingsInput) -> Result<()> {
     Ok(())
 }
 
+// --- Handlers: updates ---------------------------------------------------------------------
+
+const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+async fn update_checker(app: Shared) {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    loop {
+        refresh_update_info(&app).await;
+        tokio::time::sleep(UPDATE_INTERVAL).await;
+    }
+}
+
+async fn refresh_update_info(app: &App) -> UpdateInfo {
+    let info = tokio::task::spawn_blocking(update::check)
+        .await
+        .unwrap_or_default();
+    if let Some(e) = &info.error {
+        tracing::warn!("update check failed: {e}");
+    } else if info.available {
+        tracing::info!(latest = ?info.latest, "a new version is available");
+    }
+    *app.update_info.lock().await = info.clone();
+    info
+}
+
+fn update_json(app: &App, info: &UpdateInfo) -> serde_json::Value {
+    json!({
+        "current": info.current,
+        "latest": info.latest,
+        "available": info.available,
+        "notes_url": info.notes_url,
+        "published_at": info.published_at,
+        "checked_at": info.checked_at,
+        "error": info.error,
+        "checks_enabled": update::checks_enabled(),
+        "updating": app.updating.load(Ordering::SeqCst),
+    })
+}
+
+async fn get_update(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    let info = app.update_info.lock().await.clone();
+    Ok(Json(update_json(&app, &info)))
+}
+
+async fn check_update(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    let info = refresh_update_info(&app).await;
+    Ok(Json(update_json(&app, &info)))
+}
+
+async fn run_update(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    if app.updating.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "an update is already running",
+        ));
+    }
+    let exe = app.exe.clone();
+    tracing::info!(exe = %exe.display(), "update requested from the web interface");
+    let result = tokio::task::spawn_blocking(move || update::install_latest(&exe))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let version = match result {
+        Ok(v) => v,
+        Err(e) => {
+            app.updating.store(false, Ordering::SeqCst);
+            tracing::error!("update failed: {e:#}");
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("update failed: {e:#}"),
+            ));
+        }
+    };
+    // Answer first, then restart on the new binary (same PID, same arguments).
+    let exe = app.exe.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        tracing::info!("restarting on the new version");
+        if let Err(e) = update::reexec(&exe) {
+            tracing::error!("restart failed: {e:#}; restart the service manually");
+        }
+    });
+    Ok(Json(json!({ "updated_to": version, "restarting": true })))
+}
+
 // --- Server ---------------------------------------------------------------------------------
 
 pub struct ServeOptions {
@@ -798,7 +905,16 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         secure_cookie: opts.tls.is_some(),
         apply_enabled: opts.apply,
         last_report: Mutex::new(report),
+        update_info: Mutex::new(UpdateInfo {
+            current: update::CURRENT.to_string(),
+            ..Default::default()
+        }),
+        updating: AtomicBool::new(false),
+        exe: update::executable_path().context("cannot locate the cursus executable")?,
     });
+    if update::checks_enabled() {
+        tokio::spawn(update_checker(app.clone()));
+    }
     let router = router(app).into_make_service_with_connect_info::<SocketAddr>();
     match opts.tls {
         Some((cert, key)) => {

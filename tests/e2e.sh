@@ -20,7 +20,7 @@ WORK="$(mktemp -d)"
 STATE="$WORK/state.json"
 API="https://127.0.0.1:8443"
 PASS="e2e-password-1234"
-SRV_PID=""; HTTP_PID=""
+SRV_PID=""; HTTP_PID=""; REL_PID=""
 
 step() { printf '\n\033[1;35m==> %s\033[0m\n' "$*"; }
 fail() { E2E_FAILED=1; printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -28,6 +28,7 @@ fail() { E2E_FAILED=1; printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
 cleanup() {
   set +e
   [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null
+  [ -n "$REL_PID" ] && kill "$REL_PID" 2>/dev/null
   [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
   "$BIN" --state "$STATE" down >/dev/null 2>&1
   ip netns del client 2>/dev/null; ip netns del lan 2>/dev/null
@@ -151,11 +152,65 @@ if wg show wg0 peers | grep -qF "$PUB"; then fail "revoked peer still in wg0"; f
 src="$(seen_by_lan)"
 [ -z "$src" ] || fail "revoked client still reaches the LAN ($src)"
 
-step "State survives a restart"
+wait_health() {
+  for _ in $(seq 1 75); do curl -skf "$API/api/health" >/dev/null && return 0; sleep 0.2; done
+  return 1
+}
+
+step "Fake release server for the self-update test"
+# The "new" binary is the current one plus trailing bytes: it still runs but
+# has a different checksum, so we can tell whether it was installed.
+REL="$WORK/release"
+mkdir -p "$REL" "$WORK/bin"
+cp "$BIN" "$WORK/bin/cursus"
+{ cat "$BIN"; printf 'cursus-e2e-update-marker'; } >"$REL/cursus-x86_64-linux"
+NEW_SHA="$(sha256sum "$REL/cursus-x86_64-linux" | cut -d' ' -f1)"
+echo "0000000000000000000000000000000000000000000000000000000000000000  cursus-x86_64-linux" \
+  >"$REL/cursus-x86_64-linux.sha256"
+cat >"$REL/latest.json" <<EOF
+{"tag_name":"v99.0.0","html_url":"http://127.0.0.1:8900/notes","published_at":"2026-01-01T00:00:00Z",
+ "draft":false,"prerelease":false,"assets":[
+  {"name":"cursus-x86_64-linux","browser_download_url":"http://127.0.0.1:8900/cursus-x86_64-linux"},
+  {"name":"cursus-x86_64-linux.sha256","browser_download_url":"http://127.0.0.1:8900/cursus-x86_64-linux.sha256"}]}
+EOF
+python3 -m http.server 8900 --bind 127.0.0.1 --directory "$REL" >/dev/null 2>&1 &
+REL_PID=$!
+
+step "Restart on a copy of the binary, pointed at the fake release server"
 kill "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || true
-"$BIN" --state "$STATE" serve --listen 127.0.0.1:8443 >>"$WORK/serve.log" 2>&1 &
+CURSUS_UPDATE_URL="http://127.0.0.1:8900/latest.json" \
+  "$WORK/bin/cursus" --state "$STATE" serve --listen 127.0.0.1:8443 >>"$WORK/serve.log" 2>&1 &
 SRV_PID=$!
-for _ in $(seq 1 50); do curl -skf "$API/api/health" >/dev/null && break; sleep 0.2; done
-curl -skf "$API/api/health" >/dev/null || fail "server did not restart"
+wait_health || fail "server did not restart"
+rm -f "$WORK/jar"
+"${C[@]}" -f -d "{\"username\":\"admin\",\"password\":\"$PASS\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/login" >/dev/null \
+  || fail "login after restart refused"
+
+step "Update notification"
+"${C[@]}" -f -X POST "$API/api/update/check" >"$WORK/update.json"
+cat "$WORK/update.json"; echo
+grep -q '"available":true' "$WORK/update.json" || fail "new version not detected"
+grep -q '"latest":"99.0.0"' "$WORK/update.json" || fail "wrong latest version"
+
+step "Update with a bad checksum is refused"
+code=$("${C[@]}" -o "$WORK/upd.out" -w '%{http_code}' -X POST "$API/api/update")
+cat "$WORK/upd.out"; echo
+[ "$code" = 500 ] || fail "bad checksum not refused ($code)"
+grep -q "checksum mismatch" "$WORK/upd.out" || fail "unexpected error"
+cmp -s "$BIN" "$WORK/bin/cursus" || fail "binary changed despite bad checksum"
+
+step "Update with the right checksum installs and restarts"
+echo "$NEW_SHA  cursus-x86_64-linux" >"$REL/cursus-x86_64-linux.sha256"
+out="$("${C[@]}" -X POST "$API/api/update")"
+echo "$out"
+grep -q '"updated_to":"99.0.0"' <<<"$out" || fail "update failed"
+[ "$(sha256sum "$WORK/bin/cursus" | cut -d' ' -f1)" = "$NEW_SHA" ] || fail "binary not replaced"
+sleep 2
+wait_health || fail "server did not come back after the update"
+kill -0 "$SRV_PID" || fail "server process gone after re-exec"
+grep -q "restarting on the new version" "$WORK/serve.log" || fail "no restart logged"
+readlink "/proc/$SRV_PID/exe" | grep -qv deleted || fail "process still runs the old binary"
+ip link show wg0 >/dev/null || fail "wg0 lost during the update"
+kill "$REL_PID" 2>/dev/null || true
 
 printf '\n\033[1;32mAll end-to-end checks passed.\033[0m\n'

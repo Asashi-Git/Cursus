@@ -49,12 +49,23 @@
         <a href="#account" data-view="account"><span class="ico">◐</span>Compte</a>
       </nav>
       <div class="sidebar-foot">
+        <button id="update-pill" class="update-pill hidden" data-action="open-update" type="button">↑ Mise à jour disponible</button>
+        <span id="app-version" class="muted mono version"></span>
         <span id="whoami" class="muted"></span>
         <button class="btn btn-ghost btn-sm" data-action="logout">Déconnexion</button>
       </div>
     </aside>
 
     <main class="content">
+      <div id="update-banner" class="update-banner hidden" role="status">
+        <div><strong>Nouvelle version disponible : <span id="banner-version"></span></strong>
+          <span class="muted">Vous utilisez la version <span id="banner-current"></span>.</span></div>
+        <div class="banner-actions">
+          <a id="banner-notes" class="btn btn-ghost btn-sm" target="_blank" rel="noopener noreferrer">Notes de version</a>
+          <button class="btn btn-primary btn-sm" data-action="open-update" type="button">Mettre à jour</button>
+          <button class="btn btn-ghost btn-sm" data-action="dismiss-update" type="button" aria-label="Masquer">✕</button>
+        </div>
+      </div>
       <!-- Dashboard -->
       <section id="view-dashboard" class="view">
         <header class="page-head">
@@ -85,6 +96,17 @@
               <dd><code id="st-pubkey" class="mono truncate">–</code>
                 <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="st-pubkey">Copier</button></dd>
             </dl>
+          </div>
+        </div>
+        <div class="card version-card">
+          <div>
+            <h3>Version</h3>
+            <p>Cursus <strong id="ver-current" class="mono"></strong> <span id="ver-state" class="badge"></span></p>
+            <p id="ver-detail" class="muted spaced"></p>
+          </div>
+          <div class="banner-actions">
+            <button class="btn btn-ghost" data-action="check-update" type="button">Vérifier maintenant</button>
+            <button id="ver-update" class="btn btn-primary hidden" data-action="open-update" type="button">Mettre à jour</button>
           </div>
         </div>
       </section>
@@ -224,6 +246,25 @@
       <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
       <button type="button" class="btn btn-danger" id="confirm-ok">Confirmer</button>
     </footer>
+  </dialog>
+
+  <!-- Update -->
+  <dialog id="update-dialog" class="modal modal-sm">
+    <h3>Mettre à jour Cursus</h3>
+    <div id="update-ask">
+      <p class="spaced">Version actuelle <strong id="upd-current" class="mono"></strong> → nouvelle version <strong id="upd-latest" class="mono"></strong></p>
+      <p class="muted spaced">Le binaire est téléchargé depuis les releases GitHub du projet, sa somme SHA-256 est vérifiée, puis le service redémarre. Les tunnels VPN restent actifs pendant la mise à jour ; vous devrez simplement vous reconnecter.</p>
+      <p class="spaced"><a id="upd-notes" target="_blank" rel="noopener noreferrer">Voir les notes de version</a></p>
+      <p id="update-error" class="form-error spaced" role="alert"></p>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
+        <button type="button" class="btn btn-primary" id="update-go">Mettre à jour</button>
+      </footer>
+    </div>
+    <div id="update-progress" class="update-progress hidden">
+      <div class="spinner" aria-hidden="true"></div>
+      <p id="update-step">Téléchargement et vérification…</p>
+    </div>
   </dialog>
 
   <div id="toasts" class="toasts" aria-live="polite"></div>

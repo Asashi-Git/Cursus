@@ -72,7 +72,7 @@ function setBusy(form, busy) {
 
 // --- State ---------------------------------------------------------------------
 
-const ui = { peers: [], settings: null, status: null, editing: null, timer: null };
+const ui = { peers: [], settings: null, status: null, update: null, editing: null, timer: null };
 
 // --- Auth ----------------------------------------------------------------------
 
@@ -140,11 +140,15 @@ window.addEventListener("hashchange", route);
 async function refresh() {
   if ($("#app").classList.contains("hidden")) return;
   try {
-    const [status, peers] = await Promise.all([api("GET", "/api/status"), api("GET", "/api/peers")]);
+    const [status, peers, update] = await Promise.all([
+      api("GET", "/api/status"), api("GET", "/api/peers"), api("GET", "/api/update"),
+    ]);
     ui.status = status;
     ui.peers = peers;
+    ui.update = update;
     renderDashboard();
     renderClients();
+    renderUpdate();
   } catch (err) {
     if (err.status !== 401) toast(err.message, true);
   }
@@ -425,6 +429,100 @@ $("#password-form").addEventListener("submit", async (e) => {
   }
 });
 
+// --- Updates -------------------------------------------------------------------
+
+const dismissKey = (v) => `cursus-dismiss-${v}`;
+
+function renderUpdate() {
+  const u = ui.update;
+  if (!u) return;
+  const v = (x) => (x ? `v${x}` : "?");
+  $("#app-version").textContent = v(u.current);
+  $("#update-pill").classList.toggle("hidden", !u.available);
+  $("#update-pill").textContent = `↑ ${v(u.latest)} disponible`;
+  const dismissed = u.available && sessionStorage.getItem(dismissKey(u.latest));
+  $("#update-banner").classList.toggle("hidden", !u.available || !!dismissed);
+  $("#banner-version").textContent = v(u.latest);
+  $("#banner-current").textContent = v(u.current);
+  if (u.notes_url) $("#banner-notes").href = u.notes_url;
+  $("#ver-current").textContent = v(u.current);
+  const state = $("#ver-state");
+  state.className = "badge " + (u.available ? "new" : u.latest ? "ok" : "");
+  state.textContent = u.available ? `${v(u.latest)} disponible` : u.latest ? "à jour" : "non vérifiée";
+  $("#ver-update").classList.toggle("hidden", !u.available);
+  let detail;
+  if (!u.checks_enabled) detail = "Vérification automatique désactivée (CURSUS_UPDATE_CHECK=0).";
+  else if (u.error) detail = `Dernière vérification en échec : ${u.error}`;
+  else if (u.checked_at) detail = `Dernière vérification ${ago(u.checked_at)}. Vérification automatique toutes les 6 h.`;
+  else detail = "Première vérification en cours…";
+  $("#ver-detail").textContent = detail;
+}
+
+function dismissUpdate() {
+  if (ui.update?.latest) sessionStorage.setItem(dismissKey(ui.update.latest), "1");
+  $("#update-banner").classList.add("hidden");
+}
+
+async function checkUpdate(btn) {
+  btn.disabled = true;
+  try {
+    ui.update = await api("POST", "/api/update/check");
+    renderUpdate();
+    toast(ui.update.error ? `Vérification impossible : ${ui.update.error}` : ui.update.available
+      ? `Nouvelle version v${ui.update.latest} disponible` : "Cursus est à jour", !!ui.update.error);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openUpdate() {
+  const u = ui.update;
+  if (!u?.available) return;
+  $("#upd-current").textContent = `v${u.current}`;
+  $("#upd-latest").textContent = `v${u.latest}`;
+  $("#upd-notes").href = u.notes_url || "#";
+  $("#update-error").textContent = "";
+  $("#update-ask").classList.remove("hidden");
+  $("#update-progress").classList.add("hidden");
+  $("#update-dialog").showModal();
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+$("#update-go").addEventListener("click", async () => {
+  const target = ui.update?.latest;
+  $("#update-ask").classList.add("hidden");
+  $("#update-progress").classList.remove("hidden");
+  $("#update-step").textContent = "Téléchargement et vérification de la somme SHA-256…";
+  clearInterval(ui.timer);
+  try {
+    const r = await api("POST", "/api/update");
+    $("#update-step").textContent = `Version v${r.updated_to} installée. Redémarrage du service…`;
+  } catch (err) {
+    $("#update-ask").classList.remove("hidden");
+    $("#update-progress").classList.add("hidden");
+    $("#update-error").textContent = err.message;
+    ui.timer = setInterval(refresh, 5000);
+    return;
+  }
+  // Wait for the restarted server to answer with the new version.
+  for (let i = 0; i < 60; i++) {
+    await sleep(1500);
+    try {
+      const h = await (await fetch("/api/health", { cache: "no-store" })).json();
+      if (h.version === target) {
+        $("#update-step").textContent = `Cursus v${h.version} est en ligne. Rechargement…`;
+        await sleep(800);
+        location.reload();
+        return;
+      }
+    } catch { /* server restarting */ }
+  }
+  $("#update-step").textContent = "Le service ne répond pas encore. Vérifiez « systemctl status cursus » puis rechargez la page.";
+});
+
 // --- Global actions (event delegation, CSP-friendly) ------------------------------
 
 document.addEventListener("click", (e) => {
@@ -440,6 +538,9 @@ document.addEventListener("click", (e) => {
     case "rotate-client":
     case "delete-client": peerAction(action, name); break;
     case "close-dialog": el.closest("dialog").close(); break;
+    case "open-update": openUpdate(); break;
+    case "dismiss-update": dismissUpdate(); break;
+    case "check-update": checkUpdate(el); break;
     case "copy": copy(el.dataset.copy ?? $(`#${el.dataset.copyFrom}`).textContent); break;
   }
 });

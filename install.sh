@@ -109,7 +109,8 @@ Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
 ProtectSystem=full
-ReadWritePaths=/etc/sysctl.d /var/lib/cursus
+# /usr/local/bin stays writable so the web interface can install updates
+ReadWritePaths=/etc/sysctl.d /var/lib/cursus /usr/local/bin
 ProtectHome=yes
 PrivateTmp=yes
 
