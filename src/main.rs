@@ -62,6 +62,9 @@ enum Cmd {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Manage WireGuard interfaces (wg0, wg1...)
+    #[command(subcommand)]
+    Interface(IfaceCmd),
     /// Manage web interface users (all users have full rights)
     #[command(subcommand)]
     User(UserCmd),
@@ -104,9 +107,30 @@ struct PeerExtra {
     /// Keepalive sent by the server to this client (seconds)
     #[arg(long)]
     server_keepalive: Option<String>,
+    /// Interface of the new client (default: the first one)
+    #[arg(long)]
+    interface: Option<String>,
     /// Unix time after which the client is disabled
     #[arg(long)]
     expires_at: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum IfaceCmd {
+    /// List interfaces
+    List,
+    /// Create an interface with its own key pair, UDP port and VPN network
+    Add {
+        name: String,
+        /// UDP port (default: next free one from 51820)
+        #[arg(long)]
+        port: Option<u16>,
+        /// VPN network (default: next free 10.N.0.0/24)
+        #[arg(long)]
+        vpn_cidr: Option<String>,
+    },
+    /// Remove an interface without clients
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -228,13 +252,17 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{l}");
                 }
             }
-            println!(
-                "applied: interface {} ({}), firewall {:?}, {} mode",
-                st.settings.interface,
-                st.settings.vpn_cidr,
-                report.backend,
-                if st.settings.nat { "NAT" } else { "routed" }
-            );
+            for n in &st.nets {
+                let s = &n.settings;
+                println!(
+                    "applied: interface {} ({}, udp {}), firewall {:?}, {} mode",
+                    s.interface,
+                    s.vpn_cidr,
+                    s.listen_port,
+                    report.backend,
+                    if s.nat { "NAT" } else { "routed" }
+                );
+            }
             for w in report.warnings {
                 println!("warning: {w}");
             }
@@ -243,9 +271,12 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Down => {
             let st = State::load(&cli.state)?;
             system::teardown(&system::Sys::new(false), &st)?;
-            println!("interface {} removed", st.settings.interface);
+            for n in &st.nets {
+                println!("interface {} removed", n.name());
+            }
             Ok(())
         }
+        Cmd::Interface(i) => interface(&cli.state, i),
         Cmd::Doctor => doctor(&cli.state),
         Cmd::Peer(p) => peer(&cli.state, p),
         Cmd::Update { check } => self_update(check),
@@ -354,11 +385,12 @@ fn init(path: &Path, a: InitArgs) -> Result<()> {
     st.save(path)?;
     println!("\nState saved to {}", path.display());
     println!("Next: `cursus serve` (or `systemctl enable --now cursus`).");
-    if !st.settings.nat {
-        let lan = system::detect_net(&system::Sys::new(false), &st.settings).lan_ip;
+    let s = &st.nets[0].settings;
+    if !s.nat {
+        let lan = system::detect_net(&system::Sys::new(false), s).lan_ip;
         println!(
             "\nRouted mode: clients keep their VPN IP. On your router add the static route\n    {}\nso replies find their way back.",
-            system::route_hint(&st.settings, &lan)
+            system::route_hint(s, &lan)
         );
     }
     Ok(())
@@ -432,9 +464,14 @@ fn serve(path: PathBuf, a: ServeArgs) -> Result<()> {
         let cert = a.tls_cert.unwrap_or_else(|| dir.join("cert.pem"));
         let key = a.tls_key.unwrap_or_else(|| dir.join("key.pem"));
         let st = State::load(&path)?;
-        let net = system::detect_net(&system::Sys::new(false), &st.settings);
+        let first = st
+            .nets
+            .first()
+            .map(|n| n.settings.clone())
+            .unwrap_or_default();
+        let net = system::detect_net(&system::Sys::new(false), &first);
         let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-        for n in [st.settings.endpoint.clone(), net.lan_ip, hostname()] {
+        for n in [first.endpoint.clone(), net.lan_ip, hostname()] {
             if !n.is_empty() && !names.contains(&n) {
                 names.push(n);
             }
@@ -464,7 +501,10 @@ fn hostname() -> String {
 }
 
 fn doctor(path: &Path) -> Result<()> {
-    let settings = State::load(path).map(|s| s.settings).unwrap_or_default();
+    let settings = State::load(path)
+        .ok()
+        .and_then(|s| s.nets.first().map(|n| n.settings.clone()))
+        .unwrap_or_default();
     let checks = system::doctor(&system::Sys::new(false), &settings);
     let mut failed = 0;
     for c in &checks {
@@ -493,13 +533,25 @@ fn peer(path: &Path, cmd: PeerCmd) -> Result<()> {
     let mut st = State::load(path)?;
     match cmd {
         PeerCmd::List => {
-            println!("{:<20} {:<15} {:<6} {:<8}", "NAME", "IP", "MODE", "ENABLED");
-            for p in &st.peers {
-                let mode = match p.mode {
-                    TunnelMode::Full => "full",
-                    TunnelMode::Split => "split",
-                };
-                println!("{:<20} {:<15} {:<6} {:<8}", p.name, p.ip, mode, p.enabled);
+            println!(
+                "{:<20} {:<12} {:<15} {:<6} {:<8}",
+                "NAME", "INTERFACE", "IP", "MODE", "ENABLED"
+            );
+            for n in &st.nets {
+                for p in &n.peers {
+                    let mode = match p.mode {
+                        TunnelMode::Full => "full",
+                        TunnelMode::Split => "split",
+                    };
+                    println!(
+                        "{:<20} {:<12} {:<15} {:<6} {:<8}",
+                        p.name,
+                        n.name(),
+                        p.ip,
+                        mode,
+                        p.enabled
+                    );
+                }
             }
         }
         PeerCmd::Add {
@@ -533,25 +585,87 @@ fn peer(path: &Path, cmd: PeerCmd) -> Result<()> {
                 expires_at: extra.expires_at,
                 table: extra.table,
                 server_keepalive: extra.server_keepalive,
+                interface: extra.interface,
                 ..Default::default()
             };
             let p = web::new_peer(&st, &input)?;
-            st.peers.push(p.clone());
+            let iface = input
+                .interface
+                .clone()
+                .unwrap_or_else(|| st.nets[0].name().to_string());
+            let net = st.net_mut(&iface).context("unknown interface")?;
+            net.peers.push(p.clone());
+            print!("{}", wg::render_client_conf(net, &p));
             st.save(path)?;
-            print!("{}", wg::render_client_conf(&st, &p));
             eprintln!("client added; run `cursus apply` (or use the web UI) to activate it");
         }
         PeerCmd::Show { name } => {
-            let p = st.peer(&name).context("client not found")?;
-            print!("{}", wg::render_client_conf(&st, p));
+            let (n, p) = st.find_peer(&name).context("client not found")?;
+            print!("{}", wg::render_client_conf(n, p));
         }
         PeerCmd::Remove { name } => {
-            if st.peer(&name).is_none() {
+            if st.find_peer(&name).is_none() {
                 bail!("client not found");
             }
-            st.peers.retain(|p| p.name != name);
+            for n in &mut st.nets {
+                n.peers.retain(|p| p.name != name);
+            }
             st.save(path)?;
             println!("client {name} removed; run `cursus apply` to enforce it");
+        }
+    }
+    Ok(())
+}
+
+fn interface(path: &Path, cmd: IfaceCmd) -> Result<()> {
+    let mut st = State::load(path)?;
+    match cmd {
+        IfaceCmd::List => {
+            println!(
+                "{:<12} {:<8} {:<18} {:<8}",
+                "INTERFACE", "PORT", "NETWORK", "CLIENTS"
+            );
+            for n in &st.nets {
+                println!(
+                    "{:<12} {:<8} {:<18} {:<8}",
+                    n.name(),
+                    n.settings.listen_port,
+                    n.settings.vpn_cidr.to_string(),
+                    n.peers.len()
+                );
+            }
+        }
+        IfaceCmd::Add {
+            name,
+            port,
+            vpn_cidr,
+        } => {
+            let net = web::new_interface(&st, &name, port, vpn_cidr.as_deref())?;
+            println!(
+                "interface {} created: udp {}, {}",
+                net.name(),
+                net.settings.listen_port,
+                net.settings.vpn_cidr
+            );
+            st.nets.push(net);
+            st.save(path)?;
+            eprintln!("run `cursus apply` (or restart the service) to bring it up");
+        }
+        IfaceCmd::Remove { name } => {
+            let net = st.net(&name).context("unknown interface")?.clone();
+            if st.nets.len() == 1 {
+                bail!("cannot remove the last interface");
+            }
+            if !net.peers.is_empty() {
+                bail!(
+                    "{name} still has {} client(s): remove them first",
+                    net.peers.len()
+                );
+            }
+            system::teardown_net(&system::Sys::new(false), &net)?;
+            st.nets.retain(|n| n.name() != name);
+            st.save(path)?;
+            println!("interface {name} removed");
         }
     }
     Ok(())

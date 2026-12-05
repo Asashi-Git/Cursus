@@ -8,7 +8,7 @@
 //! Only standard tools are used (`ip`, `wg`, `nft` or `iptables`), which keeps
 //! Cursus portable across distributions.
 
-use crate::state::{FirewallBackend, Settings, State};
+use crate::state::{FirewallBackend, Net, Settings, State};
 use crate::wg;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -19,9 +19,6 @@ use std::sync::Mutex;
 
 pub const RUNTIME_DIR: &str = "/run/cursus";
 const SYSCTL_FILE: &str = "/etc/sysctl.d/99-cursus.conf";
-const CHAIN_IN: &str = "CURSUS-INPUT";
-const CHAIN_FWD: &str = "CURSUS-FORWARD";
-const CHAIN_NAT: &str = "CURSUS-POSTROUTING";
 
 /// Runs host commands, or only records them in dry-run mode (tests, demo).
 pub struct Sys {
@@ -239,7 +236,7 @@ pub struct FwdRule {
 /// Forwarding policy, first match wins:
 /// 1. client isolation, 2. per-client restrictions, 3. clients may go out,
 /// 4. replies come back, 5. LAN -> clients / site networks if allowed.
-pub fn forward_rules(st: &State) -> Vec<FwdRule> {
+pub fn forward_rules(st: &Net) -> Vec<FwdRule> {
     let s = &st.settings;
     let vpn = s.vpn_cidr.trunc().to_string();
     let vpn6 = s.vpn_cidr6.trunc().to_string();
@@ -385,13 +382,39 @@ fn iptables_rule(r: &FwdRule, wg: &str) -> Vec<String> {
     v
 }
 
-pub fn nft_ruleset(st: &State, wan: &str) -> String {
+/// Firewall objects owned by one interface: iptables chains and nft table.
+pub struct FwNames {
+    pub input: String,
+    pub forward: String,
+    pub nat: String,
+    pub nft_table: String,
+}
+
+pub fn fw_names(iface: &str) -> FwNames {
+    FwNames {
+        input: format!("CURSUS-IN-{iface}"),
+        forward: format!("CURSUS-FWD-{iface}"),
+        nat: format!("CURSUS-NAT-{iface}"),
+        nft_table: format!("cursus_{iface}"),
+    }
+}
+
+/// Names used by Cursus <= 0.7 (one interface), removed when found.
+const LEGACY_CHAINS: [(&str, &str, &str); 3] = [
+    ("filter", "CURSUS-INPUT", "INPUT"),
+    ("filter", "CURSUS-FORWARD", "FORWARD"),
+    ("nat", "CURSUS-POSTROUTING", "POSTROUTING"),
+];
+const LEGACY_NFT_TABLE: &str = "cursus";
+
+pub fn nft_ruleset(st: &Net, wan: &str) -> String {
     let s = &st.settings;
     let wg = &s.interface;
+    let table = fw_names(wg).nft_table;
     let mut r = String::new();
     // Create-then-delete makes the reload atomic and idempotent.
-    r.push_str("table inet cursus\ndelete table inet cursus\n");
-    r.push_str("table inet cursus {\n");
+    r.push_str(&format!("table inet {table}\ndelete table inet {table}\n"));
+    r.push_str(&format!("table inet {table} {{\n"));
     r.push_str("  chain input {\n    type filter hook input priority filter - 5; policy accept;\n");
     r.push_str(&format!("    udp dport {} accept\n  }}\n", s.listen_port));
     r.push_str(
@@ -432,10 +455,11 @@ pub const IPT6: &str = "ip6tables";
 
 /// (binary, table, chain, rule args) for the iptables backend: rules for
 /// both families go to iptables and, with IPv6 on, to ip6tables.
-pub type IptRule = (&'static str, &'static str, &'static str, Vec<String>);
+pub type IptRule = (&'static str, &'static str, String, Vec<String>);
 
-pub fn iptables_rules(st: &State, wan: &str) -> Vec<IptRule> {
+pub fn iptables_rules(st: &Net, wan: &str) -> Vec<IptRule> {
     let s = &st.settings;
+    let names = fw_names(&s.interface);
     let bins_for = |f: Family| -> Vec<&'static str> {
         match f {
             Family::V4 => vec![IPT4],
@@ -451,12 +475,12 @@ pub fn iptables_rules(st: &State, wan: &str) -> Vec<IptRule> {
         .collect();
     let mut v: Vec<IptRule> = bins_for(Family::Any)
         .into_iter()
-        .map(|b| (b, "filter", CHAIN_IN, input.clone()))
+        .map(|b| (b, "filter", names.input.clone(), input.clone()))
         .collect();
     for rule in forward_rules(st) {
         let args = iptables_rule(&rule, &s.interface);
         for b in bins_for(rule.family) {
-            v.push((b, "filter", CHAIN_FWD, args.clone()));
+            v.push((b, "filter", names.forward.clone(), args.clone()));
         }
     }
     let masquerade = |src: String| {
@@ -471,7 +495,7 @@ pub fn iptables_rules(st: &State, wan: &str) -> Vec<IptRule> {
         v.push((
             IPT4,
             "nat",
-            CHAIN_NAT,
+            names.nat.clone(),
             masquerade(s.vpn_cidr.trunc().to_string()),
         ));
     }
@@ -479,7 +503,7 @@ pub fn iptables_rules(st: &State, wan: &str) -> Vec<IptRule> {
         v.push((
             IPT6,
             "nat",
-            CHAIN_NAT,
+            names.nat.clone(),
             masquerade(s.vpn_cidr6.trunc().to_string()),
         ));
     }
@@ -495,17 +519,22 @@ pub struct ApplyReport {
     pub warnings: Vec<String>,
 }
 
+/// Configure forwarding, then every interface of the state.
 pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
-    let s = &st.settings;
     let mut warnings = Vec::new();
-    let net = detect_net(sys, s);
+    let first = st
+        .nets
+        .first()
+        .map(|n| n.settings.clone())
+        .unwrap_or_default();
+    let net = detect_net(sys, &first);
 
-    // 1. IP forwarding (runtime + persistent).
+    // 1. IP forwarding (runtime + persistent), shared by all interfaces.
     sys.write_file("/proc/sys/net/ipv4/ip_forward", "1", false)
         .context("cannot enable IPv4 forwarding")?;
     let mut sysctl =
         String::from("# Managed by Cursus: route VPN client traffic\nnet.ipv4.ip_forward = 1\n");
-    if s.ipv6 {
+    if st.nets.iter().any(|n| n.settings.ipv6) {
         let wan = &net.wan_interface;
         // With forwarding on, the kernel ignores router advertisements unless
         // accept_ra = 2: keep the host's own IPv6 default route (SLAAC).
@@ -526,8 +555,28 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
     if let Err(e) = sys.write_file(SYSCTL_FILE, &sysctl, false) {
         warnings.push(format!("forwarding not persisted: {e}"));
     }
+    remove_legacy_firewall(sys);
 
-    // 2. WireGuard interface.
+    // 2. Each interface.
+    let mut backend = resolve_backend(&first.firewall);
+    for n in &st.nets {
+        let r = apply_net(sys, n).with_context(|| format!("interface {}", n.name()))?;
+        backend = r.backend;
+        warnings.extend(r.warnings.into_iter().map(|w| format!("{}: {w}", n.name())));
+    }
+    Ok(ApplyReport {
+        backend,
+        wan_interface: net.wan_interface,
+        warnings,
+    })
+}
+
+/// Configure one WireGuard interface: link, keys and peers, addresses,
+/// site routes and firewall.
+pub fn apply_net(sys: &Sys, st: &Net) -> Result<ApplyReport> {
+    let s = &st.settings;
+    let mut warnings = Vec::new();
+    let net = detect_net(sys, s);
     let iface = s.interface.as_str();
     if !sys.ok("ip", &["link", "show", "dev", iface]) {
         sys.run(
@@ -571,7 +620,6 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
     )?;
     sync_site_routes(sys, st)?;
 
-    // 3. Firewall.
     let backend = resolve_backend(&s.firewall);
     match backend {
         FirewallBackend::Nftables => {
@@ -615,7 +663,7 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
 
 /// Routes to the networks located behind clients (site-to-site). Cursus owns
 /// the `proto static` routes of its interface: stale ones are removed.
-fn sync_site_routes(sys: &Sys, st: &State) -> Result<()> {
+fn sync_site_routes(sys: &Sys, st: &Net) -> Result<()> {
     let iface = st.settings.interface.as_str();
     let now = crate::state::now();
     let desired: Vec<String> = st
@@ -648,19 +696,24 @@ fn sync_site_routes(sys: &Sys, st: &State) -> Result<()> {
     Ok(())
 }
 
-const IPT_HOOKS: [(&str, &str, &str); 3] = [
-    ("filter", CHAIN_IN, "INPUT"),
-    ("filter", CHAIN_FWD, "FORWARD"),
-    ("nat", CHAIN_NAT, "POSTROUTING"),
-];
+fn hooks(iface: &str) -> [(&'static str, String, &'static str); 3] {
+    let n = fw_names(iface);
+    [
+        ("filter", n.input, "INPUT"),
+        ("filter", n.forward, "FORWARD"),
+        ("nat", n.nat, "POSTROUTING"),
+    ]
+}
 
-fn apply_iptables(sys: &Sys, st: &State, wan: &str) -> Result<()> {
+fn apply_iptables(sys: &Sys, st: &Net, wan: &str) -> Result<()> {
+    let iface = st.settings.interface.as_str();
     let mut bins = vec![IPT4];
     if st.settings.ipv6 {
         bins.push(IPT6);
     }
     for bin in &bins {
-        for (table, chain, parent) in IPT_HOOKS {
+        for (table, chain, parent) in hooks(iface) {
+            let chain = chain.as_str();
             let _ = sys.run(bin, &["-w", "-t", table, "-N", chain], None); // may exist
             sys.run(bin, &["-w", "-t", table, "-F", chain], None)
                 .with_context(|| format!("{bin} is required for this configuration"))?;
@@ -674,38 +727,61 @@ fn apply_iptables(sys: &Sys, st: &State, wan: &str) -> Result<()> {
         }
     }
     if !st.settings.ipv6 {
-        // IPv6 turned off: leave no Cursus rule in ip6tables.
-        remove_iptables_chains(sys, IPT6);
+        // IPv6 turned off: leave no rule of this interface in ip6tables.
+        remove_iptables_chains(sys, IPT6, iface);
     }
     for (bin, table, chain, rule) in iptables_rules(st, wan) {
-        let mut args = vec!["-w", "-t", table, "-A", chain];
+        let mut args = vec!["-w", "-t", table, "-A", chain.as_str()];
         args.extend(rule.iter().map(String::as_str));
         sys.run(bin, &args, None)?;
     }
     Ok(())
 }
 
-fn remove_iptables_chains(sys: &Sys, bin: &str) {
+fn remove_chain(sys: &Sys, bin: &str, table: &str, chain: &str, parent: &str) {
+    let _ = sys.run(bin, &["-w", "-t", table, "-D", parent, "-j", chain], None);
+    let _ = sys.run(bin, &["-w", "-t", table, "-F", chain], None);
+    let _ = sys.run(bin, &["-w", "-t", table, "-X", chain], None);
+}
+
+fn remove_iptables_chains(sys: &Sys, bin: &str, iface: &str) {
     if !has_cmd(bin) {
         return;
     }
-    for (table, chain, parent) in IPT_HOOKS {
-        let _ = sys.run(bin, &["-w", "-t", table, "-D", parent, "-j", chain], None);
-        let _ = sys.run(bin, &["-w", "-t", table, "-F", chain], None);
-        let _ = sys.run(bin, &["-w", "-t", table, "-X", chain], None);
+    for (table, chain, parent) in hooks(iface) {
+        remove_chain(sys, bin, table, &chain, parent);
     }
 }
 
-pub fn teardown(sys: &Sys, st: &State) -> Result<()> {
+/// Firewall objects of Cursus <= 0.7 (single interface, fixed names).
+fn remove_legacy_firewall(sys: &Sys) {
+    for bin in [IPT4, IPT6] {
+        if !has_cmd(bin) {
+            continue;
+        }
+        for (table, chain, parent) in LEGACY_CHAINS {
+            if sys.ok(bin, &["-w", "-t", table, "-S", chain]) {
+                remove_chain(sys, bin, table, chain, parent);
+            }
+        }
+    }
+    if has_cmd("nft") && sys.ok("nft", &["list", "table", "inet", LEGACY_NFT_TABLE]) {
+        let _ = sys.run("nft", &["delete", "table", "inet", LEGACY_NFT_TABLE], None);
+    }
+}
+
+/// Remove one interface and its firewall rules.
+pub fn teardown_net(sys: &Sys, st: &Net) -> Result<()> {
     let iface = st.settings.interface.as_str();
     let _ = sys.run("ip", &["link", "del", "dev", iface], None);
     match resolve_backend(&st.settings.firewall) {
         FirewallBackend::Nftables => {
-            let _ = sys.run("nft", &["delete", "table", "inet", "cursus"], None);
+            let table = fw_names(iface).nft_table;
+            let _ = sys.run("nft", &["delete", "table", "inet", &table], None);
         }
         FirewallBackend::Iptables => {
-            remove_iptables_chains(sys, IPT4);
-            remove_iptables_chains(sys, IPT6);
+            remove_iptables_chains(sys, IPT4, iface);
+            remove_iptables_chains(sys, IPT6, iface);
         }
         _ => {}
     }
@@ -716,6 +792,14 @@ pub fn teardown(sys: &Sys, st: &State) -> Result<()> {
             None,
         );
     }
+    Ok(())
+}
+
+pub fn teardown(sys: &Sys, st: &State) -> Result<()> {
+    for n in &st.nets {
+        teardown_net(sys, n)?;
+    }
+    remove_legacy_firewall(sys);
     Ok(())
 }
 
@@ -810,7 +894,7 @@ pub fn doctor(sys: &Sys, s: &Settings) -> Vec<Check> {
             let blanket: Vec<&str> = rules
                 .lines()
                 .filter(|l| {
-                    l.contains("MASQUERADE") && !l.contains(" -s ") && !l.contains(CHAIN_NAT)
+                    l.contains("MASQUERADE") && !l.contains(" -s ") && !l.contains("CURSUS-NAT-")
                 })
                 .collect();
             add(
@@ -891,7 +975,7 @@ mod tests {
         let rules = iptables_rules(&st, "eth0");
         let v6: Vec<String> = rules
             .iter()
-            .filter(|(b, _, c, _)| *b == IPT6 && *c == CHAIN_FWD)
+            .filter(|(b, _, c, _)| *b == IPT6 && c == "CURSUS-FWD-wg0")
             .map(|(_, _, _, r)| r.join(" "))
             .collect();
         assert_eq!(
@@ -911,7 +995,7 @@ mod tests {
             && r.join(" ") == "-s fd12:3456:789a::/64 -o eth0 -j MASQUERADE"));
         assert!(rules
             .iter()
-            .any(|(b, _, c, _)| *b == IPT6 && *c == CHAIN_IN));
+            .any(|(b, _, c, _)| *b == IPT6 && c == "CURSUS-IN-wg0"));
 
         let nft = nft_ruleset(&st, "eth0");
         assert!(nft.contains("ip6 saddr fd12:3456:789a::2/128 drop"));
@@ -931,14 +1015,14 @@ mod tests {
             .all(|(b, _, _, _)| *b == IPT4));
     }
 
-    fn state_with(settings: Settings) -> State {
-        State::new("k".into(), "p".into(), settings)
+    fn state_with(settings: Settings) -> Net {
+        Net::new("k".into(), "p".into(), settings)
     }
 
-    fn rules_text(st: &State) -> Vec<String> {
+    fn rules_text(st: &Net) -> Vec<String> {
         iptables_rules(st, "eth0")
             .into_iter()
-            .filter(|(b, _, c, _)| *b == IPT4 && *c == CHAIN_FWD)
+            .filter(|(b, _, c, _)| *b == IPT4 && c == "CURSUS-FWD-wg0")
             .map(|(_, _, _, r)| r.join(" "))
             .collect()
     }
@@ -1035,9 +1119,17 @@ mod tests {
     #[test]
     fn dry_run_apply_records_expected_commands() {
         let kp = wg::generate_keypair();
-        let st = State::new(kp.private, kp.public, Settings::default());
+        let st = Net::new(kp.private, kp.public, Settings::default());
         let sys = Sys::new(true);
-        apply(&sys, &st).unwrap();
+        apply(
+            &sys,
+            &State::new(
+                st.server_private_key.clone(),
+                st.server_public_key.clone(),
+                st.settings.clone(),
+            ),
+        )
+        .unwrap();
         let log = sys.log.lock().unwrap().join("\n");
         assert!(log.contains("wg syncconf wg0 /run/cursus/wg0.conf"));
         assert!(log.contains("ip -4 address add 10.0.0.1/24 dev wg0"));

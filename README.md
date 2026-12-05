@@ -13,6 +13,8 @@ une interface web moderne (thème sombre) protégée par mot de passe **et** dou
 - **2FA obligatoire** : mot de passe Argon2id + code TOTP (Aegis, Google Authenticator, …),
   protection contre le rejeu des codes, blocage après 5 échecs, sessions courtes, cookies
   `HttpOnly`/`SameSite=Strict`, protection CSRF, CSP stricte, HTTPS par défaut.
+- **Plusieurs interfaces WireGuard** (wg0, wg1…) : chacune avec ses clés, son port UDP, son
+  réseau VPN, ses réglages, ses règles de pare-feu et ses clients.
 - **Plusieurs utilisateurs** : chaque compte a son mot de passe et sa propre 2FA, avec les mêmes
   droits que l'administrateur. Création, suppression et réinitialisation de la 2FA depuis
   l'interface, confirmées par le code 2FA de la personne qui agit.
@@ -82,6 +84,7 @@ table `inet cursus` en nftables) sans jamais masquer les clients, sauf si vous a
 | `cursus doctor` | Vérifie que la machine peut faire tourner Cursus |
 | `cursus peer list/add/show/remove` | Gère les clients sans l'interface web |
 | `cursus user list/add/remove` | Gère les comptes de l'interface web |
+| `cursus interface list/add/remove` | Gère les interfaces WireGuard (wg0, wg1…) |
 | `cursus reset-admin [--username X]` | Nouveau mot de passe et nouveau secret TOTP (téléphone perdu) |
 
 L'état (paramètres, clients, clés) est stocké dans `/var/lib/cursus/state.json` (mode 600).

@@ -129,7 +129,7 @@ async function logout() {
 
 // --- Routing -------------------------------------------------------------------
 
-const VIEWS = ["dashboard", "clients", "settings", "users", "account"];
+const VIEWS = ["dashboard", "clients", "interfaces", "settings", "users", "account"];
 
 function route() {
   const view = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "dashboard";
@@ -137,6 +137,7 @@ function route() {
   $$(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
   if (view === "settings") fillSettings();
   if (view === "users") loadUsers();
+  if (view === "interfaces") renderIfaces();
   refresh();
 }
 
@@ -265,6 +266,7 @@ async function refresh() {
     renderClients();
     renderUpdate();
     if (!$("#view-dashboard").classList.contains("hidden")) loadMetrics();
+    if (!$("#view-interfaces").classList.contains("hidden")) renderIfaces();
   } catch (err) {
     if (err.status !== 401) toast(err.message, true);
   }
@@ -276,7 +278,13 @@ function renderDashboard() {
   const s = ui.status;
   if (!s) return;
   $("#st-online").textContent = `${s.peers_online} / ${s.peers_total}`;
-  $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "full" : "disabled"}">${s.up ? "actif" : "inactif"}</span>`;
+  const ifs = s.interfaces || [s];
+  if (ifs.length > 1) {
+    const up = ifs.filter((i) => i.up).length;
+    $("#st-iface").innerHTML = `${ifs.length} interfaces <span class="badge ${up === ifs.length ? "full" : "disabled"}">${up} active${up > 1 ? "s" : ""}</span>`;
+  } else {
+    $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "full" : "disabled"}">${s.up ? "actif" : "inactif"}</span>`;
+  }
   $("#st-mode").textContent = s.nat ? "NAT" : "Routé";
   $("#st-endpoint").textContent = `${s.endpoint}:${s.listen_port}`;
   $("#st-cidr").textContent = s.vpn_cidr;
@@ -299,9 +307,9 @@ function renderDashboard() {
     : `<p>Mode <strong>routé</strong> : chaque client sort avec son IP VPN
          (<span class="mono">${esc(s.vpn_cidr)}</span>). Vos règles pfSense peuvent cibler chaque client.</p>
        <div class="callout">
-         <div class="row"><span class="muted">Route statique à créer sur votre routeur</span>
-           <button class="btn btn-ghost btn-xs" data-action="copy" data-copy="${esc(s.route_hint)}">Copier</button></div>
-         <code>${esc(s.route_hint)}</code>
+         <div class="row"><span class="muted">Route${ifs.length > 1 ? "s" : ""} statique${ifs.length > 1 ? "s" : ""} à créer sur votre routeur</span>
+           <button class="btn btn-ghost btn-xs" data-action="copy" data-copy="${esc(ifs.map((i) => i.route_hint).join("\n"))}">Copier</button></div>
+         <code>${ifs.map((i) => esc(i.route_hint)).join("<br>")}</code>
        </div>
        <ol class="steps">
          <li>pfSense : <em>System › Routing › Gateways</em>, ajoutez une passerelle <span class="mono">${esc(s.lan_ip || "IP LAN du serveur")}</span>.</li>
@@ -357,7 +365,7 @@ function renderClients() {
       return `<tr>
         <td><div class="client-name"><span class="dot ${dot}"></span><div>${n}<span class="badges">${badges.join("")}</span>
           <span class="sub">${sub}</span></div></div></td>
-        <td class="mono">${esc(p.ip)}${p.ip6 ? `<span class="sub mono">${esc(p.ip6)}</span>` : ""}${p.routed_networks.length ? `<span class="sub mono">+ ${esc(p.routed_networks.join(", "))}</span>` : ""}</td>
+        <td class="mono">${(ui.status?.interfaces?.length || 1) > 1 ? `<span class="iface-tag">${esc(p.interface)}</span> ` : ""}${esc(p.ip)}${p.ip6 ? `<span class="sub mono">${esc(p.ip6)}</span>` : ""}${p.routed_networks.length ? `<span class="sub mono">+ ${esc(p.routed_networks.join(", "))}</span>` : ""}</td>
         <td>${mode}</td>
         <td>${ago(p.latest_handshake)}</td>
         <td><span class="sub">↓ ${bytes(p.rx_bytes)}</span><span class="sub">↑ ${bytes(p.tx_bytes)}</span></td>
@@ -374,7 +382,7 @@ function renderClients() {
 $("#client-search").addEventListener("input", renderClients);
 
 function renderPresetChips(selected = []) {
-  const presets = ui.settings?.split_presets || [];
+  const presets = ui.clientSettings?.split_presets || [];
   $("#preset-chips").innerHTML = presets.length
     ? presets.map((n) => `<label class="chip"><input type="checkbox" value="${esc(n)}" ${selected.includes(n) ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")
     : `<span class="muted">Aucun réseau prédéfini (voir Paramètres).</span>`;
@@ -392,8 +400,13 @@ function updateSplitBox() {
 }
 $$("#client-form [name=mode]").forEach((r) => r.addEventListener("change", updateSplitBox));
 $("#client-form [name=exclude_private]").addEventListener("change", updateSplitBox);
+$("#client-form [name=interface]").addEventListener("change", async (e) => {
+  ui.clientSettings = await settingsFor(e.target.value);
+  renderPresetChips((ui.clientSettings.split_presets || []).slice(0, 1));
+  e.target.form.dns.value = ui.clientSettings.default_dns || "";
+});
 
-function openClientDialog(peer) {
+async function openClientDialog(peer) {
   const f = $("#client-form");
   f.reset();
   ui.editing = peer?.name || null;
@@ -402,7 +415,16 @@ function openClientDialog(peer) {
   $("#client-submit").textContent = peer ? "Enregistrer" : "Créer";
   f.name.disabled = !!peer;
   $$(".edit-only", f).forEach((el) => el.classList.toggle("hidden", !peer));
-  const presets = ui.settings?.split_presets || [];
+  // Interface: chosen at creation, fixed afterwards.
+  if (!ui.ifaces.length) await loadIfaces();
+  const iface = peer?.interface || ui.ifaces[0]?.interface;
+  f.interface.innerHTML = ui.ifaces
+    .map((i) => `<option value="${esc(i.interface)}">${esc(i.interface)} · ${esc(i.vpn_cidr)} · udp ${i.listen_port}</option>`)
+    .join("");
+  f.interface.value = iface;
+  $("#client-iface-row").classList.toggle("hidden", !!peer || ui.ifaces.length < 2);
+  ui.clientSettings = await settingsFor(iface);
+  const presets = ui.clientSettings?.split_presets || [];
   const adv = $("details.advanced", f);
   if (peer) {
     f.name.value = peer.name;
@@ -432,13 +454,13 @@ function openClientDialog(peer) {
       || peer.listen_port != null || peer.table || peer.fwmark || peer.pre_up || peer.post_up
       || peer.pre_down || peer.post_down);
   } else {
-    f.dns.value = ui.settings?.default_dns || "";
+    f.dns.value = ui.clientSettings?.default_dns || "";
     renderPresetChips(presets.slice(0, 1));
     adv.open = false;
   }
-  f.keepalive.placeholder = `serveur : ${ui.settings?.keepalive ?? 25}`;
-  f.mtu.placeholder = `serveur : ${ui.settings?.mtu ?? 1420}`;
-  f.endpoint.placeholder = ui.settings?.endpoint || "";
+  f.keepalive.placeholder = `serveur : ${ui.clientSettings?.keepalive ?? 25}`;
+  f.mtu.placeholder = `serveur : ${ui.clientSettings?.mtu ?? 1420}`;
+  f.endpoint.placeholder = ui.clientSettings?.endpoint || "";
   updateSplitBox();
   $("#client-dialog").showModal();
   (peer ? f.dns : f.name).focus();
@@ -484,6 +506,7 @@ $("#client-form").addEventListener("submit", async (e) => {
       toast("Client mis à jour");
     } else {
       body.name = f.name.value.trim();
+      body.interface = f.interface.value;
       const p = await api("POST", "/api/peers", body);
       $("#client-dialog").close();
       toast(`Client ${p.name} créé (${p.ip})`);
@@ -556,9 +579,40 @@ async function peerAction(action, name) {
 
 // --- Settings ------------------------------------------------------------------
 
-async function loadSettings() {
-  ui.settings = await api("GET", "/api/settings");
+// Settings are per interface: ui.settings is the one shown on the settings page.
+ui.settingsIface = null;
+ui.ifaces = [];
+const settingsCache = {};
+
+async function settingsFor(iface) {
+  if (!settingsCache[iface]) {
+    settingsCache[iface] = await api("GET", `/api/settings?interface=${encodeURIComponent(iface)}`);
+  }
+  return settingsCache[iface];
 }
+
+async function loadIfaces() {
+  const r = await api("GET", "/api/interfaces");
+  ui.ifaces = r.interfaces;
+  ui.ifaceSuggestion = r.suggested;
+  if (!ui.ifaces.some((i) => i.interface === ui.settingsIface)) ui.settingsIface = ui.ifaces[0]?.interface || null;
+  const sel = $("#settings-iface");
+  sel.innerHTML = ui.ifaces.map((i) => `<option value="${esc(i.interface)}">${esc(i.interface)}</option>`).join("");
+  sel.value = ui.settingsIface || "";
+  sel.closest("label").classList.toggle("hidden", ui.ifaces.length < 2);
+}
+
+async function loadSettings() {
+  await loadIfaces();
+  Object.keys(settingsCache).forEach((k) => delete settingsCache[k]);
+  if (ui.settingsIface) ui.settings = await settingsFor(ui.settingsIface);
+}
+
+$("#settings-iface").addEventListener("change", async (e) => {
+  ui.settingsIface = e.target.value;
+  ui.settings = await settingsFor(ui.settingsIface);
+  fillSettings();
+});
 
 function updateIpv6Box() {
   const f = $("#settings-form");
@@ -613,7 +667,8 @@ $("#settings-form").addEventListener("submit", async (e) => {
   const portChanged = ui.settings && body.listen_port !== ui.settings.listen_port;
   setBusy(f, true);
   try {
-    ui.settings = await api("PUT", "/api/settings", body);
+    ui.settings = await api("PUT", `/api/settings?interface=${encodeURIComponent(ui.settingsIface || "")}`, body);
+    settingsCache[ui.settingsIface] = ui.settings;
     fillSettings();
     toast(portChanged || body.endpoint !== ui.status?.endpoint
       ? "Paramètres appliqués. Pensez à redistribuer les configurations clients."
@@ -1023,6 +1078,87 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(renderMetrics, 150);
 });
 
+// --- Interfaces ----------------------------------------------------------------
+
+async function renderIfaces() {
+  try {
+    await loadIfaces();
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, true);
+    return;
+  }
+  const status = new Map((ui.status?.interfaces || []).map((i) => [i.interface, i]));
+  $("#ifaces-body").innerHTML = ui.ifaces
+    .map((i) => {
+      const n = esc(i.interface);
+      const st = status.get(i.interface);
+      const dot = st ? (st.up ? "on" : "off") : "";
+      const online = st ? `${st.peers_online} en ligne / ` : "";
+      const del = ui.ifaces.length > 1
+        ? `<button class="btn btn-danger btn-sm" data-action="delete-interface" data-name="${n}">Supprimer</button>`
+        : `<span class="muted">dernière interface</span>`;
+      return `<tr>
+        <td><div class="client-name"><span class="dot ${dot}"></span><span class="mono">${n}</span>${i.ipv6 ? `<span class="badge">IPv6</span>` : ""}</div></td>
+        <td class="mono">${i.listen_port}</td>
+        <td class="mono">${esc(i.vpn_cidr)}</td>
+        <td>${online}${i.peers}</td>
+        <td><code class="mono truncate">${esc(i.public_key)}</code></td>
+        <td class="right">${del}</td></tr>`;
+    })
+    .join("");
+}
+
+function openIfaceDialog() {
+  const f = $("#iface-form");
+  f.reset();
+  const s = ui.ifaceSuggestion || {};
+  f.name.value = s.name || "";
+  f.listen_port.value = s.listen_port || "";
+  f.vpn_cidr.value = s.vpn_cidr || "";
+  $("#iface-error").textContent = "";
+  $("#iface-dialog").showModal();
+  f.name.focus();
+}
+
+$("#iface-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  setBusy(f, true);
+  $("#iface-error").textContent = "";
+  try {
+    await api("POST", "/api/interfaces", {
+      name: f.name.value.trim(),
+      listen_port: Number(f.listen_port.value),
+      vpn_cidr: f.vpn_cidr.value.trim(),
+      code: f.code.value.trim(),
+    });
+    $("#iface-dialog").close();
+    toast(`Interface ${f.name.value.trim()} créée. Redirigez le port UDP ${f.listen_port.value} vers ce serveur.`);
+    await refresh();
+    renderIfaces();
+  } catch (err) {
+    $("#iface-error").textContent = err.message;
+    f.code.value = "";
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+function deleteIface(name) {
+  withCode(
+    `Supprimer l'interface ${name} ?`,
+    `L'interface, ses clés et ses règles de pare-feu sont supprimées. Elle doit être vide (aucun client).`,
+    "Supprimer",
+    async (code) => {
+      await api("DELETE", `/api/interfaces/${encodeURIComponent(name)}`, { code });
+      toast(`Interface ${name} supprimée`);
+      if (ui.settingsIface === name) ui.settingsIface = null;
+      await refresh();
+      renderIfaces();
+    },
+  );
+}
+
 // --- Global actions (event delegation, CSP-friendly) ------------------------------
 
 document.addEventListener("click", (e) => {
@@ -1033,6 +1169,8 @@ document.addEventListener("click", (e) => {
     case "logout": logout(); break;
     case "new-client": openClientDialog(null); break;
     case "new-user": openUserDialog(); break;
+    case "new-interface": openIfaceDialog(); break;
+    case "delete-interface": deleteIface(name); break;
     case "delete-user":
     case "reset-user-totp": userAction(action, name); break;
     case "edit-client": openClientDialog(ui.peers.find((p) => p.name === name)); break;

@@ -45,6 +45,7 @@
       <nav>
         <a href="#dashboard" data-view="dashboard"><span class="ico">◈</span>Tableau de bord</a>
         <a href="#clients" data-view="clients"><span class="ico">◎</span>Clients</a>
+        <a href="#interfaces" data-view="interfaces"><span class="ico">⇄</span>Interfaces</a>
         <a href="#settings" data-view="settings"><span class="ico">⚙</span>Paramètres</a>
         <a href="#users" data-view="users"><span class="ico">◉</span>Utilisateurs</a>
         <a href="#account" data-view="account"><span class="ico">◐</span>Compte</a>
@@ -170,10 +171,28 @@
         </div>
       </section>
 
+      <!-- Interfaces -->
+      <section id="view-interfaces" class="view hidden">
+        <header class="page-head">
+          <div><h2>Interfaces WireGuard</h2><p class="muted">Chaque interface a ses clés, son port UDP, son réseau VPN et ses clients</p></div>
+          <div class="head-actions">
+            <button class="btn btn-primary" data-action="new-interface" type="button">+ Nouvelle interface</button>
+          </div>
+        </header>
+        <div class="card table-card">
+          <table class="table">
+            <thead><tr><th>Interface</th><th>Port UDP</th><th>Réseau VPN</th><th>Clients</th><th>Clé publique</th><th class="right">Actions</th></tr></thead>
+            <tbody id="ifaces-body"></tbody>
+          </table>
+        </div>
+        <p class="muted spaced">Pensez à rediriger chaque port UDP vers ce serveur sur votre routeur, et à créer une route statique pour chaque réseau VPN en mode routé.</p>
+      </section>
+
       <!-- Settings -->
       <section id="view-settings" class="view hidden">
         <header class="page-head">
           <div><h2>Paramètres</h2><p class="muted">Appliqués immédiatement au serveur</p></div>
+          <label class="inline-select">Interface<select id="settings-iface"></select></label>
         </header>
         <form id="settings-form" class="card form-grid">
           <label>Point d'accès public (IP ou FQDN)<input name="endpoint" required></label>
@@ -278,6 +297,7 @@
         <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
       </header>
       <label>Nom<input name="name" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" placeholder="marc-laptop" required></label>
+      <label class="create-only" id="client-iface-row">Interface<select name="interface"></select></label>
       <fieldset class="segmented">
         <legend>Tunnel</legend>
         <label><input type="radio" name="mode" value="full" checked><span>Complet<small>Tout le trafic passe par le VPN</small></span></label>
@@ -395,6 +415,26 @@
         <p class="callout warn">Ce QR code ne sera plus affiché. Fermez cette fenêtre une fois scanné.</p>
       </div>
     </div>
+  </dialog>
+
+  <!-- New interface -->
+  <dialog id="iface-dialog" class="modal modal-sm">
+    <form id="iface-form" method="dialog">
+      <header class="modal-head">
+        <h3>Nouvelle interface</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+      </header>
+      <p class="muted">Nouvelle paire de clés ; point d'accès, DNS et pare-feu repris de la première interface.</p>
+      <label>Nom<input name="name" class="mono" pattern="[a-z][a-z0-9]{0,11}" maxlength="12" required></label>
+      <label>Port UDP<input name="listen_port" type="number" min="1" max="65535" required></label>
+      <label>Réseau VPN<input name="vpn_cidr" class="mono" required></label>
+      <label>Votre code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+      <p id="iface-error" class="form-error" role="alert"></p>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
+        <button type="submit" class="btn btn-primary">Créer</button>
+      </footer>
+    </form>
   </dialog>
 
   <!-- Ask the current user's 2FA code -->

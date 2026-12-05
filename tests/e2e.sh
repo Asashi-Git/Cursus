@@ -67,7 +67,7 @@ for _ in $(seq 1 50); do curl -skf "$API/api/health" >/dev/null && break; sleep 
 curl -skf "$API/api/health" | grep -q '"ok":true' || fail "server did not start"
 ip link show wg0 >/dev/null || fail "wg0 not created"
 [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "ip_forward not enabled"
-iptables -S FORWARD | grep -q -- '-j CURSUS-FORWARD' || fail "FORWARD jump missing"
+iptables -S FORWARD | grep -q -- '-j CURSUS-FWD-wg0' || fail "FORWARD jump missing"
 
 step "HTTP port redirects to HTTPS"
 loc="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' 'http://127.0.0.1:8080/clients?x=1')"
@@ -155,7 +155,7 @@ ip netns exec client ping -c1 -W3 10.0.0.1 >/dev/null || fail "server VPN IP unr
 
 step "NAT mode: LAN host must see the server IP"
 "${C[@]}" -f -X PUT -d '{"nat":true,"wan_interface":"veth-lan"}' "$API/api/settings" >/dev/null
-iptables -t nat -S CURSUS-POSTROUTING | grep -q MASQUERADE || fail "MASQUERADE rule missing"
+iptables -t nat -S CURSUS-NAT-wg0 | grep -q MASQUERADE || fail "MASQUERADE rule missing"
 conntrack -F >/dev/null 2>&1 || true
 src="$(seen_by_lan)"
 echo "LAN host saw: ${src:-nothing}"
@@ -163,7 +163,7 @@ echo "LAN host saw: ${src:-nothing}"
 
 step "Back to routed mode"
 "${C[@]}" -f -X PUT -d '{"nat":false,"wan_interface":""}' "$API/api/settings" >/dev/null
-if iptables -t nat -S CURSUS-POSTROUTING | grep -q MASQUERADE; then fail "MASQUERADE still present"; fi
+if iptables -t nat -S CURSUS-NAT-wg0 | grep -q MASQUERADE; then fail "MASQUERADE still present"; fi
 conntrack -F >/dev/null 2>&1 || true
 [ "$(seen_by_lan)" = "10.0.0.2" ] || fail "client IP not restored after disabling NAT"
 
@@ -171,7 +171,7 @@ step "Server-side restriction blocks networks outside the client's list"
 # The client still routes 192.168.100.0/24 into the tunnel by itself, but
 # the server must drop it once that network is not in its allowed list.
 "${C[@]}" -f -X PATCH -d '{"mode":"split","split_networks":["192.168.99.0/24"],"restrict":true}' "$API/api/peers/alice" >/dev/null
-iptables -S CURSUS-FORWARD | grep -q -- '-s 10.0.0.2/32 -j DROP' || fail "restriction rule missing"
+iptables -S CURSUS-FWD-wg0 | grep -q -- '-s 10.0.0.2/32 -j DROP' || fail "restriction rule missing"
 conntrack -F >/dev/null 2>&1 || true
 src="$(seen_by_lan)"
 [ -z "$src" ] || fail "restricted client still reaches the LAN ($src)"
@@ -184,7 +184,7 @@ step "Site-to-site: networks behind a client get a route and AllowedIPs"
   "$API/api/peers" >/dev/null || fail "site client creation failed"
 ip -4 route show 192.168.200.0/24 | grep -q "dev wg0" || fail "no route to the site network"
 wg show wg0 allowed-ips | grep -q "192.168.200.0/24" || fail "site network not in AllowedIPs"
-iptables -S CURSUS-FORWARD | grep -q -- '-o wg0 -d 192.168.200.0/24 -j ACCEPT' || fail "LAN -> site rule missing"
+iptables -S CURSUS-FWD-wg0 | grep -q -- '-o wg0 -d 192.168.200.0/24 -j ACCEPT' || fail "LAN -> site rule missing"
 code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d '{"name":"site-c","routed_networks":["192.168.200.128/25"]}' "$API/api/peers")
 [ "$code" = 400 ] || fail "overlapping site network accepted ($code)"
 "${C[@]}" -f -X DELETE "$API/api/peers/site-b" -o /dev/null
@@ -199,7 +199,7 @@ wg show wg0 peers | grep -qF "$PUB" || fail "client not restored after clearing 
 
 step "Client isolation"
 "${C[@]}" -f -X PUT -d '{"client_isolation":true}' "$API/api/settings" >/dev/null
-iptables -S CURSUS-FORWARD | grep -q -- '-i wg0 -o wg0 -d 10.0.0.0/24 -j DROP' || fail "isolation rule missing"
+iptables -S CURSUS-FWD-wg0 | grep -q -- '-i wg0 -o wg0 -d 10.0.0.0/24 -j DROP' || fail "isolation rule missing"
 [ "$(seen_by_lan)" = "10.0.0.2" ] || fail "isolation must not block the LAN"
 "${C[@]}" -f -X PUT -d '{"client_isolation":false}' "$API/api/settings" >/dev/null
 
@@ -212,7 +212,7 @@ ip -n lan -6 route add "$V6NET" via fd99::1
   || fail "cannot enable IPv6"
 ip -6 addr show dev wg0 | grep -q "fd12:3456:789a::1/64" || fail "wg0 has no IPv6 address"
 [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 1 ] || fail "IPv6 forwarding not enabled"
-ip6tables -S CURSUS-FORWARD | grep -q -- '-i wg0 -j ACCEPT' || fail "ip6tables rules missing"
+ip6tables -S CURSUS-FWD-wg0 | grep -q -- '-i wg0 -j ACCEPT' || fail "ip6tables rules missing"
 wg show wg0 allowed-ips | grep -q "fd12:3456:789a::2/128" || fail "client IPv6 not in AllowedIPs"
 # Full tunnel for alice, so that the client claims ::/0.
 "${C[@]}" -f -X PATCH -d '{"mode":"full"}' "$API/api/peers/alice" >/dev/null
@@ -243,7 +243,7 @@ src="$(seen6)"
 echo "LAN host saw over IPv6: ${src:-nothing}"
 [ "$src" = "fd12:3456:789a::2" ] || fail "routed IPv6: expected fd12:3456:789a::2, got '$src'"
 "${C[@]}" -f -X PUT -d '{"nat6":true,"wan_interface":"veth-lan"}' "$API/api/settings" >/dev/null
-ip6tables -t nat -S CURSUS-POSTROUTING | grep -q MASQUERADE || fail "NAT66 rule missing"
+ip6tables -t nat -S CURSUS-NAT-wg0 | grep -q MASQUERADE || fail "NAT66 rule missing"
 conntrack -F >/dev/null 2>&1 || true
 src="$(seen6)"
 echo "LAN host saw over IPv6 with NAT66: ${src:-nothing}"
@@ -258,9 +258,9 @@ if ip6tables -S 2>/dev/null | grep -q CURSUS; then fail "ip6tables rules left af
 step "nftables backend renders and loads"
 if command -v nft >/dev/null; then
   "${C[@]}" -f -X PUT -d '{"firewall":"nftables"}' "$API/api/settings" >/dev/null
-  nft list table inet cursus | grep -q 'iifname "wg0" accept' || fail "nft table not loaded"
+  nft list table inet cursus_wg0 | grep -q 'iifname "wg0" accept' || fail "nft table not loaded"
   "${C[@]}" -f -X PUT -d '{"firewall":"auto"}' "$API/api/settings" >/dev/null
-  nft delete table inet cursus 2>/dev/null || true
+  nft delete table inet cursus_wg0 2>/dev/null || true
 fi
 
 step "Metrics: the connected client and its traffic are counted"
@@ -275,6 +275,51 @@ done
 echo "latest sample: $latest"
 [ -n "$seen" ] || fail "metrics never counted the online client and its traffic"
 echo "$latest" | grep -Eq '"cpu":[0-9]' || fail "no CPU value"
+
+step "Second WireGuard interface: own port, network, firewall and traffic"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d "{\"name\":\"wg1\",\"listen_port\":51820,\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces")
+[ "$code" = 400 ] || fail "duplicate UDP port accepted ($code)"
+"${C[@]}" -f -d "{\"name\":\"wg1\",\"listen_port\":51821,\"vpn_cidr\":\"10.1.0.0/24\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$API/api/interfaces" >/dev/null || fail "interface creation failed"
+ip link show wg1 >/dev/null || fail "wg1 not created"
+[ "$(wg show wg1 listen-port)" = 51821 ] || fail "wg1 does not listen on 51821"
+ip -4 addr show dev wg1 | grep -q "10.1.0.1/24" || fail "wg1 has no address"
+iptables -S CURSUS-FWD-wg1 | grep -q -- '-i wg1 -j ACCEPT' || fail "wg1 firewall chain missing"
+iptables -S CURSUS-FWD-wg0 | grep -q -- '-i wg0 -j ACCEPT' || fail "wg0 rules lost"
+"${C[@]}" -f -d '{"name":"bob-lab","interface":"wg1","mode":"split","split_networks":["192.168.100.0/24"],"dns":""}' \
+  "$API/api/peers" >"$WORK/bob.json" || fail "client creation on wg1 failed"
+grep -q '"ip":"10.1.0.2"' "$WORK/bob.json" || fail "wg1 client got $(cat "$WORK/bob.json")"
+"${C[@]}" -f "$API/api/peers/bob-lab/config" >"$WORK/bob.conf"
+grep -q "Endpoint = 172.30.0.1:51821" "$WORK/bob.conf" || fail "wg1 client endpoint is not port 51821"
+BOB_PUB="$(sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p' "$WORK/bob.json")"
+wg show wg1 peers | grep -qF "$BOB_PUB" || fail "client not loaded in wg1"
+if wg show wg0 peers | grep -qF "$BOB_PUB"; then fail "wg1 client leaked into wg0"; fi
+# Second tunnel from the same client namespace, bound to wgc2.
+wg-quick strip "$WORK/bob.conf" >"$WORK/bob.wg"
+ip -n client link add wgc2 type wireguard
+ip netns exec client wg setconf wgc2 "$WORK/bob.wg"
+ip -n client addr add 10.1.0.2/32 dev wgc2
+ip -n client link set wgc2 up
+ip -n client route add 10.1.0.0/24 dev wgc2
+ip -n lan route add 10.1.0.0/24 via 192.168.100.1
+# Traffic sourced from 10.1.0.2 leaves through wgc2 (policy routing).
+ip -n client rule add from 10.1.0.2 table 101
+ip -n client route add 192.168.100.0/24 dev wgc2 table 101
+ip netns exec client ping -c1 -W3 10.1.0.1 >/dev/null || fail "wg1 server address unreachable"
+src="$(ip netns exec client curl -s --max-time 5 --interface 10.1.0.2 http://192.168.100.2:8000/ || true)"
+echo "LAN host saw through wg1: ${src:-nothing}"
+[ "$src" = "10.1.0.2" ] || fail "routed through wg1: expected 10.1.0.2, got '$src'"
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "wg0 client broken by wg1"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wg1")
+[ "$code" = 400 ] || fail "interface with clients deleted ($code)"
+"${C[@]}" -f -X DELETE "$API/api/peers/bob-lab" -o /dev/null
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE -d "{\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/interfaces/wg1")
+[ "$code" = 204 ] || fail "empty interface not deleted ($code)"
+if ip link show wg1 >/dev/null 2>&1; then fail "wg1 still exists"; fi
+if iptables -S 2>/dev/null | grep -q CURSUS-FWD-wg1; then fail "wg1 firewall chain left behind"; fi
+ip -n client link del wgc2
+ip -n client rule del from 10.1.0.2 table 101
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "wg0 broken after deleting wg1"
 
 step "Disable then revoke: client loses access"
 "${C[@]}" -f -X PATCH -d '{"enabled":false}' "$API/api/peers/alice" >/dev/null

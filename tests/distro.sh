@@ -40,3 +40,13 @@ grep -Eq '"endpoint": "([0-9]{1,3}\.){3}[0-9]{1,3}"|"endpoint": "[0-9a-f:]+"' /t
 echo "distro OK"
 cursus --state /tmp/cursus-auto/state.json apply --dry-run | grep -q "ip -6 address add fd"
 echo "distro OK (with IPv6)"
+
+# Several WireGuard interfaces
+cursus --state "$ST" interface add wg1
+cursus --state "$ST" interface list | grep -q "^wg1 *51821 *10.1.0.0/24"
+cursus --state "$ST" peer add lab --interface wg1
+cursus --state "$ST" peer show lab | grep -q "Endpoint = vpn.example.org:51821"
+if cursus --state "$ST" interface remove wg1; then echo "removing a non-empty interface must fail"; exit 1; fi
+cursus --state "$ST" peer remove lab
+cursus --state "$ST" apply --dry-run | grep -q "ip link add dev wg1 type wireguard"
+echo "distro OK (several interfaces)"

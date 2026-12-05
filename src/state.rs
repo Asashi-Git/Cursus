@@ -343,28 +343,97 @@ fn subtract_one(net: Ipv4Net, ex: &Ipv4Net) -> Vec<Ipv4Net> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     pub version: u32,
-    pub server_private_key: String,
-    pub server_public_key: String,
-    pub settings: Settings,
+    /// WireGuard interfaces (wg0, wg1...), each with its keys, settings and clients.
+    #[serde(default)]
+    pub nets: Vec<Net>,
+    #[serde(default)]
+    pub users: Vec<Admin>,
     /// Single account of state files written by Cursus <= 0.3; moved into
     /// `users` when loading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<Admin>,
+    // Single-interface layout of Cursus <= 0.7, moved into `nets` on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Settings>,
+    #[serde(default, rename = "peers", skip_serializing_if = "Vec::is_empty")]
+    legacy_peers: Vec<Peer>,
+}
+
+/// One WireGuard interface: its key pair, settings and clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Net {
+    pub server_private_key: String,
+    pub server_public_key: String,
+    pub settings: Settings,
     #[serde(default)]
-    pub users: Vec<Admin>,
     pub peers: Vec<Peer>,
 }
 
-impl State {
+impl Net {
     pub fn new(private_key: String, public_key: String, settings: Settings) -> Self {
-        State {
-            version: 2,
+        Net {
             server_private_key: private_key,
             server_public_key: public_key,
             settings,
-            admin: None,
-            users: Vec::new(),
             peers: Vec::new(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.settings.interface
+    }
+
+    pub fn peer(&self, name: &str) -> Option<&Peer> {
+        self.peers.iter().find(|p| p.name == name)
+    }
+
+    pub fn peer_mut(&mut self, name: &str) -> Option<&mut Peer> {
+        self.peers.iter_mut().find(|p| p.name == name)
+    }
+
+    /// First free host address of the VPN network (server address excluded).
+    pub fn allocate_ip(&self) -> Result<Ipv4Addr> {
+        let server = self.settings.server_ip();
+        for ip in self.settings.vpn_cidr.hosts() {
+            if ip == server || self.peers.iter().any(|p| p.ip == ip) {
+                continue;
+            }
+            return Ok(ip);
+        }
+        bail!("no free address left in {}", self.settings.vpn_cidr)
+    }
+}
+
+/// Interface names: a letter then letters/digits, 12 characters max (they
+/// also name firewall chains and nftables tables).
+pub fn validate_iface_name(name: &str) -> Result<()> {
+    let ok = (1..=12).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !ok {
+        bail!("invalid interface name: a lowercase letter then letters/digits, 12 max (e.g. wg1)");
+    }
+    Ok(())
+}
+
+impl State {
+    /// A state with one interface.
+    pub fn new(private_key: String, public_key: String, settings: Settings) -> Self {
+        State {
+            version: 3,
+            nets: vec![Net::new(private_key, public_key, settings)],
+            users: Vec::new(),
+            admin: None,
+            server_private_key: None,
+            server_public_key: None,
+            settings: None,
+            legacy_peers: Vec::new(),
         }
     }
 
@@ -383,8 +452,38 @@ impl State {
                 self.users.insert(0, a);
             }
         }
-        self.version = self.version.max(2);
+        if let (Some(private), Some(public), Some(settings)) = (
+            self.server_private_key.take(),
+            self.server_public_key.take(),
+            self.settings.take(),
+        ) {
+            let mut net = Net::new(private, public, settings);
+            net.peers = std::mem::take(&mut self.legacy_peers);
+            self.nets.insert(0, net);
+        }
+        self.version = self.version.max(3);
         self
+    }
+
+    pub fn net(&self, iface: &str) -> Option<&Net> {
+        self.nets.iter().find(|n| n.name() == iface)
+    }
+
+    pub fn net_mut(&mut self, iface: &str) -> Option<&mut Net> {
+        self.nets.iter_mut().find(|n| n.name() == iface)
+    }
+
+    /// Client names are unique across all interfaces.
+    pub fn find_peer(&self, name: &str) -> Option<(&Net, &Peer)> {
+        self.nets.iter().find_map(|n| n.peer(name).map(|p| (n, p)))
+    }
+
+    pub fn find_peer_mut(&mut self, name: &str) -> Option<&mut Peer> {
+        self.nets.iter_mut().find_map(|n| n.peer_mut(name))
+    }
+
+    pub fn all_peers(&self) -> impl Iterator<Item = &Peer> {
+        self.nets.iter().flat_map(|n| n.peers.iter())
     }
 
     pub fn user(&self, username: &str) -> Option<&Admin> {
@@ -411,26 +510,6 @@ impl State {
         }
         fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
         Ok(())
-    }
-
-    pub fn peer(&self, name: &str) -> Option<&Peer> {
-        self.peers.iter().find(|p| p.name == name)
-    }
-
-    pub fn peer_mut(&mut self, name: &str) -> Option<&mut Peer> {
-        self.peers.iter_mut().find(|p| p.name == name)
-    }
-
-    /// First free host address of the VPN network (server address excluded).
-    pub fn allocate_ip(&self) -> Result<Ipv4Addr> {
-        let server = self.settings.server_ip();
-        for ip in self.settings.vpn_cidr.hosts() {
-            if ip == server || self.peers.iter().any(|p| p.ip == ip) {
-                continue;
-            }
-            return Ok(ip);
-        }
-        bail!("no free address left in {}", self.settings.vpn_cidr)
     }
 }
 
@@ -554,7 +633,7 @@ mod tests {
 
     #[test]
     fn allocation_skips_server_and_used_ips_exactly() {
-        let mut st = State::new("a".into(), "b".into(), Settings::default());
+        let mut st = Net::new("a".into(), "b".into(), Settings::default());
         assert_eq!(
             st.allocate_ip().unwrap(),
             "10.0.0.2".parse::<Ipv4Addr>().unwrap()
@@ -579,7 +658,7 @@ mod tests {
             vpn_cidr: "10.9.0.0/30".parse().unwrap(),
             ..Settings::default()
         };
-        let mut st = State::new("a".into(), "b".into(), s);
+        let mut st = Net::new("a".into(), "b".into(), s);
         st.peers.push(peer("x", "10.9.0.2"));
         assert!(st.allocate_ip().is_err());
     }
@@ -647,6 +726,43 @@ mod tests {
     }
 
     #[test]
+    fn single_interface_layout_is_migrated() {
+        // State file written by Cursus <= 0.7: keys, settings and peers at the top.
+        let legacy = serde_json::json!({
+            "version": 2,
+            "server_private_key": "PRIV",
+            "server_public_key": "PUB",
+            "settings": Settings::default(),
+            "users": [],
+            "peers": [peer("marc", "10.0.0.2")],
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, legacy.to_string()).unwrap();
+        let st = State::load(&path).unwrap();
+        assert_eq!(st.nets.len(), 1);
+        assert_eq!(st.nets[0].name(), "wg0");
+        assert_eq!(st.nets[0].server_public_key, "PUB");
+        assert_eq!(st.find_peer("marc").unwrap().0.name(), "wg0");
+        st.save(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("\"server_public_key\": \"PUB\",\n  \"settings\""));
+        let back: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(back.get("settings").is_none() && back.get("peers").is_none());
+        assert_eq!(State::load(&path).unwrap().nets[0].peers.len(), 1);
+    }
+
+    #[test]
+    fn interface_names_are_validated() {
+        for ok in ["wg0", "wg12", "labo", "site2"] {
+            assert!(validate_iface_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "0wg", "wg-1", "WG0", "wg_0", "averyverylongname"] {
+            assert!(validate_iface_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn legacy_single_admin_is_migrated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
@@ -678,7 +794,7 @@ mod tests {
         let st = State::new("priv".into(), "pub".into(), Settings::default());
         st.save(&path).unwrap();
         let back = State::load(&path).unwrap();
-        assert_eq!(back.server_public_key, "pub");
+        assert_eq!(back.nets[0].server_public_key, "pub");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

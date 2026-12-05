@@ -102,6 +102,14 @@ pub fn router(app: Shared) -> Router {
         .route("/api/peers/{name}/qr", get(peer_qr))
         .route("/api/peers/{name}/rotate", post(rotate_peer))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route(
+            "/api/interfaces",
+            get(list_interfaces).post(create_interface),
+        )
+        .route(
+            "/api/interfaces/{iface}",
+            axum::routing::delete(delete_interface),
+        )
         .route("/api/account/password", post(change_password))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{username}", axum::routing::delete(delete_user))
@@ -522,6 +530,7 @@ async fn reset_user_totp(
 #[derive(Serialize)]
 struct PeerView {
     name: String,
+    interface: String,
     ip: String,
     public_key: String,
     mode: TunnelMode,
@@ -565,6 +574,7 @@ fn peer_view(
     let now = state::now();
     PeerView {
         name: p.name.clone(),
+        interface: settings.interface.clone(),
         ip: p.ip.to_string(),
         public_key: p.public_key.clone(),
         mode: p.mode,
@@ -609,49 +619,78 @@ async fn status(
 ) -> ApiResult<Json<serde_json::Value>> {
     guard(&app, &method, &headers).await?;
     let st = app.state.lock().await.clone();
-    let s = &st.settings;
-    let (net, up, stats) = tokio::task::block_in_place(|| {
-        (
-            system::detect_net(&app.sys, s),
-            system::interface_up(&app.sys, &s.interface),
-            system::peer_stats(&app.sys, &s.interface),
-        )
-    });
-    let views: Vec<PeerView> = st
-        .peers
-        .iter()
-        .map(|p| peer_view(p, &st.settings, &stats))
-        .collect();
+    let first = st.nets.first().ok_or_else(no_interface)?;
+    let net = tokio::task::block_in_place(|| system::detect_net(&app.sys, &first.settings));
+    let stats = tokio::task::block_in_place(|| all_stats(&app, &st));
+    let lan6 = if net.lan_ip6.is_empty() {
+        "<server LAN IPv6>".to_string()
+    } else {
+        net.lan_ip6.clone()
+    };
+    let mut ifaces = Vec::new();
+    let (mut total, mut online) = (0, 0);
+    for n in &st.nets {
+        let s = &n.settings;
+        let up = tokio::task::block_in_place(|| system::interface_up(&app.sys, &s.interface));
+        let views: Vec<PeerView> = n.peers.iter().map(|p| peer_view(p, s, &stats)).collect();
+        let n_online = views.iter().filter(|v| v.online).count();
+        total += views.len();
+        online += n_online;
+        ifaces.push(json!({
+            "interface": s.interface,
+            "up": up,
+            "public_key": n.server_public_key,
+            "endpoint": s.endpoint,
+            "listen_port": s.listen_port,
+            "vpn_cidr": s.vpn_cidr.trunc().to_string(),
+            "server_ip": s.server_ip().to_string(),
+            "nat": s.nat,
+            "route_hint": system::route_hint(s, &net.lan_ip),
+            "ipv6": s.ipv6,
+            "nat6": s.nat6,
+            "vpn_cidr6": s.vpn_cidr6.trunc().to_string(),
+            "server_ip6": s.server_ip6().to_string(),
+            "route_hint6": format!("{} via {lan6}", s.vpn_cidr6.trunc()),
+            "peers_total": views.len(),
+            "peers_online": n_online,
+        }));
+    }
     let report = app.last_report.lock().await.clone();
     let forwarding = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    Ok(Json(json!({
+    // Top-level fields describe the first interface (dashboard summary).
+    let mut out = ifaces[0].clone();
+    let extra = json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "interface": s.interface,
-        "up": up,
-        "public_key": st.server_public_key,
-        "endpoint": s.endpoint,
-        "listen_port": s.listen_port,
-        "vpn_cidr": s.vpn_cidr.trunc().to_string(),
-        "server_ip": s.server_ip().to_string(),
-        "nat": s.nat,
+        "interfaces": ifaces,
         "firewall": report.as_ref().map(|r| format!("{:?}", r.backend).to_lowercase()),
         "warnings": report.map(|r| r.warnings).unwrap_or_default(),
         "wan_interface": net.wan_interface,
         "lan_ip": net.lan_ip,
-        "route_hint": system::route_hint(s, &net.lan_ip),
-        "ipv6": s.ipv6,
-        "nat6": s.nat6,
-        "vpn_cidr6": s.vpn_cidr6.trunc().to_string(),
-        "server_ip6": s.server_ip6().to_string(),
         "lan_ip6": net.lan_ip6,
-        "route_hint6": format!("{} via {}", s.vpn_cidr6.trunc(), if net.lan_ip6.is_empty() { "<server LAN IPv6>" } else { &net.lan_ip6 }),
         "forwarding": forwarding,
         "apply_enabled": app.apply_enabled,
-        "peers_total": views.len(),
-        "peers_online": views.iter().filter(|v| v.online).count(),
-    })))
+        "peers_total": total,
+        "peers_online": online,
+    });
+    if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    Ok(Json(out))
+}
+
+fn no_interface() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "no WireGuard interface configured")
+}
+
+/// Runtime statistics of every interface, by peer public key.
+fn all_stats(app: &App, st: &State) -> std::collections::HashMap<String, wg::PeerStats> {
+    let mut stats = std::collections::HashMap::new();
+    for n in &st.nets {
+        stats.extend(system::peer_stats(&app.sys, n.name()));
+    }
+    stats
 }
 
 // --- Handlers: peers ------------------------------------------------------------------------
@@ -663,12 +702,11 @@ async fn list_peers(
 ) -> ApiResult<Json<Vec<PeerView>>> {
     guard(&app, &method, &headers).await?;
     let st = app.state.lock().await.clone();
-    let stats =
-        tokio::task::block_in_place(|| system::peer_stats(&app.sys, &st.settings.interface));
+    let stats = tokio::task::block_in_place(|| all_stats(&app, &st));
     Ok(Json(
-        st.peers
+        st.nets
             .iter()
-            .map(|p| peer_view(p, &st.settings, &stats))
+            .flat_map(|n| n.peers.iter().map(|p| peer_view(p, &n.settings, &stats)))
             .collect(),
     ))
 }
@@ -681,10 +719,9 @@ async fn get_peer(
 ) -> ApiResult<Json<PeerView>> {
     guard(&app, &method, &headers).await?;
     let st = app.state.lock().await.clone();
-    let p = st.peer(&name).ok_or_else(not_found)?;
-    let stats =
-        tokio::task::block_in_place(|| system::peer_stats(&app.sys, &st.settings.interface));
-    Ok(Json(peer_view(p, &st.settings, &stats)))
+    let (n, p) = st.find_peer(&name).ok_or_else(not_found)?;
+    let stats = tokio::task::block_in_place(|| system::peer_stats(&app.sys, n.name()));
+    Ok(Json(peer_view(p, &n.settings, &stats)))
 }
 
 fn not_found() -> ApiError {
@@ -722,6 +759,8 @@ pub struct PeerInput {
     pub pre_down: Option<String>,
     pub post_down: Option<String>,
     pub server_keepalive: Option<String>,
+    /// Interface of a new client (default: the first one).
+    pub interface: Option<String>,
 }
 
 /// wg-quick `Table`: off, auto, a table number or a table name.
@@ -800,9 +839,15 @@ fn overlaps(a: &Ipv4Net, b: &Ipv4Net) -> bool {
 }
 
 /// Apply user input to `p`, validating it against the rest of the state.
-pub fn apply_peer_input(st: &State, p: &mut Peer, input: &PeerInput) -> Result<()> {
-    let s = &st.settings;
-    let others = || st.peers.iter().filter(|o| o.name != p.name);
+pub fn apply_peer_input(st: &State, iface: &str, p: &mut Peer, input: &PeerInput) -> Result<()> {
+    let net = st
+        .net(iface)
+        .with_context(|| format!("unknown interface {iface:?}"))?;
+    let s = &net.settings;
+    // Same interface: addresses must differ.
+    let others = || net.peers.iter().filter(|o| o.name != p.name);
+    // Any interface: keys and routed networks are global to the host.
+    let everyone = || st.all_peers().filter(|o| o.name != p.name);
     if let Some(mode) = input.mode {
         p.mode = mode;
     }
@@ -851,7 +896,9 @@ pub fn apply_peer_input(st: &State, p: &mut Peer, input: &PeerInput) -> Result<(
         .filter(|s| !s.is_empty())
     {
         let key = wg::validate_public_key(key)?;
-        if key == st.server_public_key || others().any(|o| o.public_key == key) {
+        if st.nets.iter().any(|n| n.server_public_key == key)
+            || everyone().any(|o| o.public_key == key)
+        {
             bail!("this public key is already used");
         }
         if key != p.public_key {
@@ -872,10 +919,10 @@ pub fn apply_peer_input(st: &State, p: &mut Peer, input: &PeerInput) -> Result<(
             if n.prefix_len() == 0 {
                 bail!("0.0.0.0/0 cannot be routed to a client; use a full tunnel instead");
             }
-            if overlaps(n, &s.vpn_cidr) {
-                bail!("{n} overlaps the VPN network");
+            if let Some(other) = st.nets.iter().find(|x| overlaps(n, &x.settings.vpn_cidr)) {
+                bail!("{n} overlaps the VPN network of {}", other.name());
             }
-            if let Some(o) = others().find(|o| o.routed_networks.iter().any(|x| overlaps(x, n))) {
+            if let Some(o) = everyone().find(|o| o.routed_networks.iter().any(|x| overlaps(x, n))) {
                 bail!("{n} is already routed to {}", o.name);
             }
         }
@@ -980,24 +1027,40 @@ pub fn validate_dns(dns: &str) -> Result<String> {
 pub fn new_peer(st: &State, input: &PeerInput) -> Result<Peer> {
     let name = input.name.clone().unwrap_or_default();
     state::validate_peer_name(&name)?;
-    if st.peer(&name).is_some() {
+    if st.find_peer(&name).is_some() {
         bail!("a client named {name:?} already exists");
     }
+    let net = match input.interface.as_deref().filter(|s| !s.is_empty()) {
+        Some(i) => st
+            .net(i)
+            .with_context(|| format!("unknown interface {i:?}"))?,
+        None => st
+            .nets
+            .first()
+            .context("no WireGuard interface configured")?,
+    };
     let kp = wg::generate_keypair();
     let mut p = Peer {
         name,
-        ip: st.allocate_ip()?,
+        ip: net.allocate_ip()?,
         private_key: kp.private,
         public_key: kp.public,
         preshared_key: input.preshared_key.unwrap_or(true).then(wg::generate_psk),
         mode: input.mode.unwrap_or(TunnelMode::Full),
         split_networks: Vec::new(),
-        dns: validate_dns(input.dns.as_deref().unwrap_or(&st.settings.default_dns))?,
+        dns: validate_dns(input.dns.as_deref().unwrap_or(&net.settings.default_dns))?,
         created_at: state::now(),
         ..Default::default()
     };
-    apply_peer_input(st, &mut p, input)?;
+    apply_peer_input(st, net.name(), &mut p, input)?;
     Ok(p)
+}
+
+/// Interface name of the interface holding a client.
+fn peer_iface(st: &State, name: &str) -> ApiResult<String> {
+    st.find_peer(name)
+        .map(|(n, _)| n.name().to_string())
+        .ok_or_else(not_found)
 }
 
 /// Apply `new` to the host and persist it; roll back the host on failure.
@@ -1030,13 +1093,19 @@ async fn create_peer(
     guard(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
     let peer = new_peer(&st, &input)?;
+    let iface = match input.interface.as_deref().filter(|s| !s.is_empty()) {
+        Some(i) => i.to_string(),
+        None => st.nets[0].name().to_string(),
+    };
     let mut new = st.clone();
-    new.peers.push(peer.clone());
+    let net = new.net_mut(&iface).ok_or_else(no_interface)?;
+    net.peers.push(peer.clone());
+    let settings = net.settings.clone();
     commit(&app, &mut st, new).await?;
-    tracing::info!(name = %peer.name, ip = %peer.ip, "client created");
+    tracing::info!(name = %peer.name, ip = %peer.ip, %iface, "client created");
     Ok((
         StatusCode::CREATED,
-        Json(peer_view(&peer, &st.settings, &Default::default())),
+        Json(peer_view(&peer, &settings, &Default::default())),
     ))
 }
 
@@ -1049,14 +1118,22 @@ async fn update_peer(
 ) -> ApiResult<Json<PeerView>> {
     guard(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    let mut p = st.peer(&name).cloned().ok_or_else(not_found)?;
-    apply_peer_input(&st, &mut p, &input)?;
+    let iface = peer_iface(&st, &name)?;
+    let mut p = st
+        .find_peer(&name)
+        .map(|(_, p)| p.clone())
+        .ok_or_else(not_found)?;
+    apply_peer_input(&st, &iface, &mut p, &input)?;
     let mut new = st.clone();
-    if let Some(slot) = new.peer_mut(&name) {
+    if let Some(slot) = new.find_peer_mut(&name) {
         *slot = p.clone();
     }
+    let settings = new
+        .net(&iface)
+        .map(|n| n.settings.clone())
+        .unwrap_or_default();
     commit(&app, &mut st, new).await?;
-    Ok(Json(peer_view(&p, &st.settings, &Default::default())))
+    Ok(Json(peer_view(&p, &settings, &Default::default())))
 }
 
 async fn delete_peer(
@@ -1067,13 +1144,13 @@ async fn delete_peer(
 ) -> ApiResult<StatusCode> {
     guard(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    if st.peer(&name).is_none() {
-        return Err(not_found());
-    }
+    let iface = peer_iface(&st, &name)?;
     let mut new = st.clone();
-    new.peers.retain(|p| p.name != name);
+    if let Some(n) = new.net_mut(&iface) {
+        n.peers.retain(|p| p.name != name);
+    }
     commit(&app, &mut st, new).await?;
-    tracing::info!(%name, "client revoked");
+    tracing::info!(%name, %iface, "client revoked");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1085,15 +1162,20 @@ async fn rotate_peer(
 ) -> ApiResult<Json<PeerView>> {
     guard(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
+    let iface = peer_iface(&st, &name)?;
     let mut new = st.clone();
-    let p = new.peer_mut(&name).ok_or_else(not_found)?;
+    let settings = new
+        .net(&iface)
+        .map(|n| n.settings.clone())
+        .unwrap_or_default();
+    let p = new.find_peer_mut(&name).ok_or_else(not_found)?;
     let kp = wg::generate_keypair();
     p.private_key = kp.private;
     p.public_key = kp.public;
     if p.preshared_key.is_some() {
         p.preshared_key = Some(wg::generate_psk());
     }
-    let view = peer_view(p, &st.settings, &Default::default());
+    let view = peer_view(p, &settings, &Default::default());
     commit(&app, &mut st, new).await?;
     Ok(Json(view))
 }
@@ -1106,8 +1188,8 @@ async fn peer_config(
 ) -> ApiResult<Response> {
     guard(&app, &method, &headers).await?;
     let st = app.state.lock().await;
-    let p = st.peer(&name).ok_or_else(not_found)?;
-    let conf = wg::render_client_conf(&st, p);
+    let (n, p) = st.find_peer(&name).ok_or_else(not_found)?;
+    let conf = wg::render_client_conf(n, p);
     let disposition = format!("attachment; filename=\"{}.conf\"", p.name);
     Ok((
         [
@@ -1130,14 +1212,14 @@ async fn peer_qr(
 ) -> ApiResult<Response> {
     guard(&app, &method, &headers).await?;
     let st = app.state.lock().await;
-    let p = st.peer(&name).ok_or_else(not_found)?;
+    let (n, p) = st.find_peer(&name).ok_or_else(not_found)?;
     if !p.has_private_key() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "no QR code: the private key of this client stays on its device",
         ));
     }
-    let conf = wg::render_client_conf(&st, p);
+    let conf = wg::render_client_conf(n, p);
     let svg = qrcode::QrCode::new(conf.as_bytes())
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .render::<qrcode::render::svg::Color>()
@@ -1168,31 +1250,277 @@ struct SettingsInput {
     fwmark: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct IfaceQuery {
+    interface: Option<String>,
+}
+
+/// The interface named in `?interface=`, or the first one.
+fn iface_name(st: &State, q: &IfaceQuery) -> ApiResult<String> {
+    match q.interface.as_deref().filter(|s| !s.is_empty()) {
+        Some(i) if st.net(i).is_some() => Ok(i.to_string()),
+        Some(i) => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("unknown interface {i:?}"),
+        )),
+        None => st
+            .nets
+            .first()
+            .map(|n| n.name().to_string())
+            .ok_or_else(no_interface),
+    }
+}
+
 async fn get_settings(
     AxState(app): AxState<Shared>,
     method: Method,
     headers: HeaderMap,
+    Query(q): Query<IfaceQuery>,
 ) -> ApiResult<Json<state::Settings>> {
     guard(&app, &method, &headers).await?;
-    Ok(Json(app.state.lock().await.settings.clone()))
+    let st = app.state.lock().await;
+    let iface = iface_name(&st, &q)?;
+    Ok(Json(
+        st.net(&iface)
+            .map(|n| n.settings.clone())
+            .unwrap_or_default(),
+    ))
 }
 
 async fn put_settings(
     AxState(app): AxState<Shared>,
     method: Method,
     headers: HeaderMap,
+    Query(q): Query<IfaceQuery>,
     Json(input): Json<SettingsInput>,
 ) -> ApiResult<Json<state::Settings>> {
     guard(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
+    let iface = iface_name(&st, &q)?;
     let mut new = st.clone();
-    apply_settings(&mut new, input)?;
+    apply_settings(&mut new, &iface, input)?;
     commit(&app, &mut st, new).await?;
-    Ok(Json(st.settings.clone()))
+    Ok(Json(
+        st.net(&iface)
+            .map(|n| n.settings.clone())
+            .unwrap_or_default(),
+    ))
 }
 
-fn apply_settings(st: &mut State, i: SettingsInput) -> Result<()> {
-    let s = &mut st.settings;
+/// Settings of one interface, checked against the other interfaces.
+fn apply_settings(st: &mut State, iface: &str, i: SettingsInput) -> Result<()> {
+    let net = st
+        .net_mut(iface)
+        .with_context(|| format!("unknown interface {iface:?}"))?;
+    apply_net_settings(net, i)?;
+    check_no_conflict(st, iface)
+}
+
+/// Two interfaces cannot share a UDP port or overlapping VPN networks.
+fn check_no_conflict(st: &State, iface: &str) -> Result<()> {
+    let me = st
+        .net(iface)
+        .with_context(|| format!("unknown interface {iface:?}"))?;
+    let s = &me.settings;
+    for other in st.nets.iter().filter(|n| n.name() != iface) {
+        let o = &other.settings;
+        if o.listen_port == s.listen_port {
+            bail!(
+                "UDP port {} is already used by {}",
+                s.listen_port,
+                other.name()
+            );
+        }
+        if overlaps(&o.vpn_cidr, &s.vpn_cidr) {
+            bail!(
+                "{} overlaps the VPN network of {} ({})",
+                s.vpn_cidr,
+                other.name(),
+                o.vpn_cidr
+            );
+        }
+        if s.ipv6
+            && o.ipv6
+            && (o.vpn_cidr6.contains(&s.vpn_cidr6) || s.vpn_cidr6.contains(&o.vpn_cidr6))
+        {
+            bail!(
+                "{} overlaps the IPv6 network of {}",
+                s.vpn_cidr6,
+                other.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+// --- Handlers: interfaces -----------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct NewIfaceReq {
+    name: String,
+    listen_port: Option<u16>,
+    vpn_cidr: Option<String>,
+    /// TOTP code of the user performing the action.
+    code: String,
+}
+
+/// Next free "wgN" name, UDP port and 10.N.0.0/24 network.
+pub fn suggest_interface(st: &State) -> (String, u16, String) {
+    let name = (0..)
+        .map(|i| format!("wg{i}"))
+        .find(|n| st.net(n).is_none())
+        .unwrap_or_default();
+    let port = (51820..u16::MAX)
+        .find(|p| st.nets.iter().all(|n| n.settings.listen_port != *p))
+        .unwrap_or(51821);
+    let cidr = (0..=255u8)
+        .map(|i| format!("10.{i}.0.0/24"))
+        .find(|c| {
+            let c: Ipv4Net = c.parse().unwrap();
+            st.nets.iter().all(|n| !overlaps(&n.settings.vpn_cidr, &c))
+        })
+        .unwrap_or_else(|| "10.200.0.0/24".into());
+    (name, port, cidr)
+}
+
+/// A new interface with fresh keys, copying the reusable settings of the
+/// first interface (endpoint, DNS, firewall...).
+pub fn new_interface(
+    st: &State,
+    name: &str,
+    port: Option<u16>,
+    cidr: Option<&str>,
+) -> Result<state::Net> {
+    state::validate_iface_name(name)?;
+    if st.net(name).is_some() {
+        bail!("interface {name} already exists");
+    }
+    let (_, free_port, free_cidr) = suggest_interface(st);
+    let mut settings = st
+        .nets
+        .first()
+        .map(|n| n.settings.clone())
+        .unwrap_or_default();
+    settings.interface = name.to_string();
+    settings.listen_port = port.unwrap_or(free_port);
+    settings.vpn_cidr = cidr
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or(&free_cidr)
+        .trim()
+        .parse::<Ipv4Net>()
+        .context("invalid VPN network")?
+        .trunc();
+    if settings.vpn_cidr.prefix_len() > 30 {
+        bail!("VPN network too small (max /30)");
+    }
+    settings.vpn_cidr6 = state::random_ula();
+    settings.fwmark = None;
+    let kp = wg::generate_keypair();
+    let net = state::Net::new(kp.private, kp.public, settings);
+    let mut probe = st.clone();
+    probe.nets.push(net.clone());
+    check_no_conflict(&probe, name)?;
+    Ok(net)
+}
+
+async fn list_interfaces(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await;
+    let (name, port, cidr) = suggest_interface(&st);
+    let list: Vec<serde_json::Value> = st
+        .nets
+        .iter()
+        .map(|n| {
+            json!({
+                "interface": n.name(),
+                "listen_port": n.settings.listen_port,
+                "vpn_cidr": n.settings.vpn_cidr.trunc().to_string(),
+                "ipv6": n.settings.ipv6,
+                "endpoint": n.settings.endpoint,
+                "public_key": n.server_public_key,
+                "peers": n.peers.len(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "interfaces": list,
+        "suggested": { "name": name, "listen_port": port, "vpn_cidr": cidr },
+    })))
+}
+
+async fn create_interface(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(req): Json<NewIfaceReq>,
+) -> ApiResult<StatusCode> {
+    let me = guard(&app, &method, &headers).await?;
+    confirm_code(&app, &me, &req.code).await?;
+    let mut st = app.state.lock().await;
+    let net = new_interface(
+        &st,
+        req.name.trim(),
+        req.listen_port,
+        req.vpn_cidr.as_deref(),
+    )?;
+    let mut new = st.clone();
+    new.nets.push(net);
+    commit(&app, &mut st, new).await?;
+    tracing::info!(by = %me, iface = %req.name, "interface created");
+    Ok(StatusCode::CREATED)
+}
+
+async fn delete_interface(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(iface): UrlPath<String>,
+    Json(req): Json<CodeReq>,
+) -> ApiResult<StatusCode> {
+    let me = guard(&app, &method, &headers).await?;
+    {
+        let st = app.state.lock().await;
+        let net = st.net(&iface).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("unknown interface {iface:?}"),
+            )
+        })?;
+        if st.nets.len() == 1 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "cannot delete the last interface",
+            ));
+        }
+        if !net.peers.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{iface} still has {} client(s): revoke them first",
+                    net.peers.len()
+                ),
+            ));
+        }
+    }
+    confirm_code(&app, &me, &req.code).await?;
+    let mut st = app.state.lock().await;
+    let removed = st.net(&iface).cloned().ok_or_else(no_interface)?;
+    let mut new = st.clone();
+    new.nets.retain(|n| n.name() != iface);
+    commit(&app, &mut st, new).await?;
+    if app.apply_enabled {
+        tokio::task::block_in_place(|| system::teardown_net(&app.sys, &removed))?;
+    }
+    tracing::info!(by = %me, %iface, "interface deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn apply_net_settings(net: &mut state::Net, i: SettingsInput) -> Result<()> {
+    let s = &mut net.settings;
     if let Some(e) = i.endpoint {
         let e = e.trim().to_string();
         if e.is_empty() || e.contains(char::is_whitespace) || e.contains('/') {
@@ -1207,20 +1535,20 @@ fn apply_settings(st: &mut State, i: SettingsInput) -> Result<()> {
         s.listen_port = p;
     }
     if let Some(c) = i.vpn_cidr {
-        let net: Ipv4Net = c.trim().parse().context("invalid VPN network")?;
-        let net = net.trunc();
-        if net.prefix_len() > 30 {
+        let cidr: Ipv4Net = c.trim().parse().context("invalid VPN network")?;
+        let cidr = cidr.trunc();
+        if cidr.prefix_len() > 30 {
             bail!("VPN network too small (max /30)");
         }
-        let server = net.hosts().next().unwrap_or(net.network());
-        for p in &st.peers {
-            if !net.contains(&p.ip) || p.ip == server {
-                bail!("client {} ({}) does not fit in {net}", p.name, p.ip);
+        let server = cidr.hosts().next().unwrap_or(cidr.network());
+        for p in &net.peers {
+            if !cidr.contains(&p.ip) || p.ip == server {
+                bail!("client {} ({}) does not fit in {cidr}", p.name, p.ip);
             }
         }
-        st.settings.vpn_cidr = net;
+        net.settings.vpn_cidr = cidr;
     }
-    let s = &mut st.settings;
+    let s = &mut net.settings;
     if let Some(n) = i.nat {
         s.nat = n;
     }
@@ -1298,8 +1626,7 @@ async fn expiry_enforcer(app: Shared) {
         let now = state::now();
         let st = app.state.lock().await;
         let expired: Vec<String> = st
-            .peers
-            .iter()
+            .all_peers()
             .filter(|p| p.enabled && p.expires_at.is_some_and(|t| t > last && t <= now))
             .map(|p| p.name.clone())
             .collect();
@@ -1417,10 +1744,10 @@ async fn run_update(
 async fn metrics_sampler(app: Shared) {
     let mut ticks: u64 = 0;
     loop {
-        let iface = app.state.lock().await.settings.interface.clone();
+        let st = app.state.lock().await.clone();
         let reading = tokio::task::block_in_place(|| {
             let (cpu_times, mem_total, mem_used, cpus) = metrics::read_system();
-            let stats = system::peer_stats(&app.sys, &iface);
+            let stats = all_stats(&app, &st);
             let now = state::now();
             metrics::Reading {
                 cpu_times,
@@ -1525,7 +1852,7 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         for w in &r.warnings {
             tracing::warn!("{w}");
         }
-        tracing::info!(backend = ?r.backend, wan = %r.wan_interface, nat = st.settings.nat, "network configured");
+        tracing::info!(backend = ?r.backend, wan = %r.wan_interface, interfaces = st.nets.len(), "network configured");
         report = Some(r);
     }
     let metrics_path = state_path.with_file_name("metrics.json");
@@ -1752,6 +2079,86 @@ mod tests {
     }
 
     #[test]
+    fn several_interfaces() {
+        let mut s = st();
+        let (name, port, cidr) = suggest_interface(&s);
+        assert_eq!(
+            (name.as_str(), port, cidr.as_str()),
+            ("wg1", 51821, "10.1.0.0/24")
+        );
+        let wg1 = new_interface(&s, "wg1", None, None).unwrap();
+        assert_eq!(wg1.settings.listen_port, 51821);
+        assert_ne!(
+            wg1.server_public_key, s.nets[0].server_public_key,
+            "own key pair"
+        );
+        s.nets.push(wg1);
+
+        // Conflicts with an existing interface are refused.
+        assert!(new_interface(&s, "wg1", None, None).is_err(), "name taken");
+        assert!(
+            new_interface(&s, "wg2", Some(51820), None).is_err(),
+            "port taken"
+        );
+        assert!(
+            new_interface(&s, "wg2", None, Some("10.0.0.0/16")).is_err(),
+            "overlap"
+        );
+        assert!(new_interface(&s, "Wg-2", None, None).is_err(), "bad name");
+        let mut probe = s.clone();
+        assert!(apply_settings(
+            &mut probe,
+            "wg1",
+            SettingsInput {
+                listen_port: Some(51820),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Clients take addresses from their own interface; names stay unique.
+        let a = new_peer(&s, &named("alice")).unwrap();
+        s.nets[0].peers.push(a);
+        let b = new_peer(
+            &s,
+            &PeerInput {
+                interface: Some("wg1".into()),
+                ..named("bob")
+            },
+        )
+        .unwrap();
+        assert_eq!(b.ip.to_string(), "10.1.0.2");
+        s.nets[1].peers.push(b);
+        assert!(new_peer(
+            &s,
+            &PeerInput {
+                interface: Some("wg1".into()),
+                ..named("alice")
+            }
+        )
+        .is_err());
+        assert!(new_peer(
+            &s,
+            &PeerInput {
+                interface: Some("nope".into()),
+                ..named("carol")
+            }
+        )
+        .is_err());
+        let (n, _) = s.find_peer("bob").unwrap();
+        assert!(wg::render_client_conf(n, n.peer("bob").unwrap())
+            .contains(&format!("PublicKey = {}", s.nets[1].server_public_key)));
+        assert!(wg::render_client_conf(n, n.peer("bob").unwrap()).contains(":51821"));
+
+        // Each interface has its own firewall objects.
+        let r0 = system::iptables_rules(&s.nets[0], "eth0");
+        let r1 = system::iptables_rules(&s.nets[1], "eth0");
+        assert!(r0.iter().all(|(_, _, c, _)| c.ends_with("-wg0")));
+        assert!(r1.iter().all(|(_, _, c, _)| c.ends_with("-wg1")));
+        assert!(system::nft_ruleset(&s.nets[1], "eth0").contains("table inet cursus_wg1 {"));
+    }
+
+    #[test]
     fn wg_quick_client_options() {
         let s = st();
         let p = new_peer(
@@ -1769,14 +2176,14 @@ mod tests {
         )
         .unwrap();
         let mut s2 = s.clone();
-        s2.peers.push(p.clone());
-        let conf = wg::render_client_conf(&s2, &p);
+        s2.nets[0].peers.push(p.clone());
+        let conf = wg::render_client_conf(&s2.nets[0], &p);
         assert!(conf.contains("ListenPort = 51821"));
         assert!(conf.contains("Table = off"));
         assert!(conf.contains("FwMark = 0x4d2"));
         assert!(conf.contains("PostUp = iptables -A FORWARD -i %i -j ACCEPT; sysctl"));
         assert!(!conf.contains("PreUp"));
-        assert!(wg::render_server_conf(&s2).contains("PersistentKeepalive = 25"));
+        assert!(wg::render_server_conf(&s2.nets[0]).contains("PersistentKeepalive = 25"));
 
         let bad = |input: PeerInput| new_peer(&s, &input).is_err();
         assert!(
@@ -1802,23 +2209,25 @@ mod tests {
         let mut s3 = s.clone();
         apply_settings(
             &mut s3,
+            "wg0",
             SettingsInput {
                 fwmark: Some("0xca6c".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(s3.settings.fwmark, Some(0xca6c));
-        assert!(wg::render_server_conf(&s3).contains("FwMark = 51820"));
+        assert_eq!(s3.nets[0].settings.fwmark, Some(0xca6c));
+        assert!(wg::render_server_conf(&s3.nets[0]).contains("FwMark = 51820"));
         apply_settings(
             &mut s3,
+            "wg0",
             SettingsInput {
                 fwmark: Some("off".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(s3.settings.fwmark, None);
+        assert_eq!(s3.nets[0].settings.fwmark, None);
     }
 
     #[test]
@@ -1845,7 +2254,7 @@ mod tests {
         assert!(!p.has_private_key());
         assert_eq!((p.keepalive, p.mtu), (Some(0), Some(1380)));
         assert_eq!(p.description, "Téléphonede Marc");
-        s.peers.push(p);
+        s.nets[0].peers.push(p);
 
         fn bad_on(s: &State, input: PeerInput) -> bool {
             new_peer(s, &input).is_err()
@@ -1902,7 +2311,7 @@ mod tests {
             },
         )
         .unwrap();
-        s.peers.push(site);
+        s.nets[0].peers.push(site);
         let routed = |n: &str| PeerInput {
             routed_networks: Some(vec![n.into()]),
             ..named("site-c")
@@ -1913,9 +2322,10 @@ mod tests {
         assert!(new_peer(&s, &routed("192.168.51.0/24")).is_ok());
 
         // Empty override resets to the server default
-        let mut p = s.peer("phone").unwrap().clone();
+        let mut p = s.nets[0].peer("phone").unwrap().clone();
         apply_peer_input(
             &s,
+            "wg0",
             &mut p,
             &PeerInput {
                 mtu: Some(String::new()),
@@ -1940,7 +2350,7 @@ mod tests {
         assert_eq!(p.ip.to_string(), "10.0.0.2");
         assert!(p.preshared_key.is_some());
         assert_eq!(p.dns, "1.1.1.1");
-        st.peers.push(p);
+        st.nets[0].peers.push(p);
         assert!(new_peer(&st, &input).is_err(), "duplicate name");
     }
 
@@ -1951,13 +2361,14 @@ mod tests {
             preshared_key: Some(false),
             ..named("a")
         };
-        st.peers.push(new_peer(&st, &input).unwrap());
+        let p = new_peer(&st, &input).unwrap();
+        st.nets[0].peers.push(p);
         let change = |c: &str| SettingsInput {
             vpn_cidr: Some(c.into()),
             ..Default::default()
         };
-        assert!(apply_settings(&mut st.clone(), change("10.8.0.0/24")).is_err());
-        assert!(apply_settings(&mut st, change("10.0.0.0/16")).is_ok());
-        assert_eq!(st.settings.vpn_cidr.to_string(), "10.0.0.0/16");
+        assert!(apply_settings(&mut st.clone(), "wg0", change("10.8.0.0/24")).is_err());
+        assert!(apply_settings(&mut st, "wg0", change("10.0.0.0/16")).is_ok());
+        assert_eq!(st.nets[0].settings.vpn_cidr.to_string(), "10.0.0.0/16");
     }
 }

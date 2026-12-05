@@ -1,6 +1,6 @@
 //! WireGuard keys, configuration rendering and runtime statistics.
 
-use crate::state::{Peer, State};
+use crate::state::{Net, Peer};
 #[cfg(test)]
 use anyhow::{bail, Result};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -49,7 +49,7 @@ pub fn generate_psk() -> String {
 
 /// Configuration for `wg setconf`/`wg syncconf` (no wg-quick only keys such
 /// as Address, DNS or PostUp: Cursus manages addresses and firewall itself).
-pub fn render_server_conf(st: &State) -> String {
+pub fn render_server_conf(st: &Net) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "[Interface]");
     let _ = writeln!(out, "PrivateKey = {}", st.server_private_key);
@@ -81,7 +81,7 @@ pub fn render_server_conf(st: &State) -> String {
 pub const PRIVATE_KEY_PLACEHOLDER: &str = "REPLACE_WITH_THE_PRIVATE_KEY_OF_THIS_DEVICE";
 
 /// wg-quick compatible client configuration (import into any WireGuard app).
-pub fn render_client_conf(st: &State, p: &Peer) -> String {
+pub fn render_client_conf(st: &Net, p: &Peer) -> String {
     let s = &st.settings;
     let mut out = String::new();
     let _ = writeln!(out, "# Cursus client: {}", p.name);
@@ -201,9 +201,9 @@ mod tests {
     use super::*;
     use crate::state::{Settings, TunnelMode};
 
-    fn sample() -> State {
+    fn sample() -> Net {
         let kp = generate_keypair();
-        let mut st = State::new(kp.private, kp.public, Settings::default());
+        let mut st = Net::new(kp.private, kp.public, Settings::default());
         st.settings.endpoint = "vpn.example.org".into();
         let c = generate_keypair();
         st.peers.push(Peer {
