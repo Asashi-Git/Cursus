@@ -1,0 +1,922 @@
+//! HTTPS web interface and JSON API.
+
+use crate::auth::{self, Sessions};
+use crate::state::{self, Peer, State, TunnelMode};
+use crate::system::{self, ApplyReport, Sys};
+use crate::wg;
+use anyhow::{bail, Context, Result};
+use axum::extract::{ConnectInfo, Path as UrlPath, Request, State as AxState};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const APP_CSS: &str = include_str!("../web/app.css");
+const APP_JS: &str = include_str!("../web/app.js");
+const LOGO_SVG: &str = include_str!("../web/logo.svg");
+const COOKIE: &str = "cursus_session";
+const ONLINE_WINDOW: u64 = 180;
+
+pub struct App {
+    pub state: Mutex<State>,
+    pub state_path: PathBuf,
+    pub sys: Sys,
+    pub sessions: Mutex<Sessions>,
+    pub secure_cookie: bool,
+    pub apply_enabled: bool,
+    pub last_report: Mutex<Option<ApplyReport>>,
+}
+
+type Shared = Arc<App>;
+
+// --- Errors ---------------------------------------------------------------------
+
+pub struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn new(code: StatusCode, msg: impl Into<String>) -> Self {
+        ApiError(code, msg.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+    }
+}
+
+type ApiResult<T> = std::result::Result<T, ApiError>;
+
+// --- Router -------------------------------------------------------------------------
+
+pub fn router(app: Shared) -> Router {
+    Router::new()
+        .route("/", get(|| async { html(INDEX_HTML) }))
+        .route(
+            "/app.css",
+            get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
+        )
+        .route(
+            "/app.js",
+            get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
+        )
+        .route(
+            "/logo.svg",
+            get(|| async { asset("image/svg+xml", LOGO_SVG) }),
+        )
+        .route("/api/health", get(health))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/me", get(me))
+        .route("/api/status", get(status))
+        .route("/api/peers", get(list_peers).post(create_peer))
+        .route(
+            "/api/peers/{name}",
+            get(get_peer).patch(update_peer).delete(delete_peer),
+        )
+        .route("/api/peers/{name}/config", get(peer_config))
+        .route("/api/peers/{name}/qr", get(peer_qr))
+        .route("/api/peers/{name}/rotate", post(rotate_peer))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/account/password", post(change_password))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(app)
+}
+
+fn html(body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
+}
+
+fn asset(ctype: &'static str, body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, ctype),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    let set = |h: &mut HeaderMap, k: &'static str, v: &'static str| {
+        h.insert(k, HeaderValue::from_static(v));
+    };
+    set(
+        h,
+        "content-security-policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
+         connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    );
+    set(h, "x-content-type-options", "nosniff");
+    set(h, "x-frame-options", "DENY");
+    set(h, "referrer-policy", "no-referrer");
+    set(
+        h,
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=()",
+    );
+    if !h.contains_key(header::CACHE_CONTROL) {
+        set(h, "cache-control", "no-store");
+    }
+    res
+}
+
+// --- Auth helpers ---------------------------------------------------------------------
+
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+/// Require a valid session; mutating requests also need the `X-Cursus`
+/// header, which browsers cannot send cross-site without CORS (CSRF guard).
+async fn guard(app: &App, method: &Method, headers: &HeaderMap) -> ApiResult<()> {
+    let token = session_token(headers)
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "not authenticated"))?;
+    if !app.sessions.lock().await.validate(&token) {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "session expired"));
+    }
+    if method != Method::GET && headers.get("x-cursus").map(|v| v.as_bytes()) != Some(b"1") {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "missing X-Cursus header",
+        ));
+    }
+    Ok(())
+}
+
+fn cookie_header(app: &App, token: &str, max_age: u64) -> HeaderValue {
+    let secure = if app.secure_cookie { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
+    ))
+    .expect("cookie header is ASCII")
+}
+
+// --- Handlers: auth ------------------------------------------------------------------------
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+    code: String,
+}
+
+async fn login(
+    AxState(app): AxState<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> ApiResult<Response> {
+    if headers.get("x-cursus").map(|v| v.as_bytes()) != Some(b"1") {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "missing X-Cursus header",
+        ));
+    }
+    let ip: IpAddr = addr.ip();
+    if let Some(wait) = app.sessions.lock().await.locked(ip) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many attempts, retry in {wait}s"),
+        ));
+    }
+    let admin = app.state.lock().await.admin.clone();
+    let Some(admin) = admin else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no admin: run `cursus init`",
+        ));
+    };
+    // Always run the (slow) hash check, even for a wrong username.
+    let pw_hash = admin.password_hash.clone();
+    let pw = req.password.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || auth::verify_password(&pw, &pw_hash))
+        .await
+        .unwrap_or(false);
+    let user_ok = req.username == admin.username;
+    let step = auth::verify_totp(&admin.totp_secret, &req.code, state::now());
+
+    let mut sessions = app.sessions.lock().await;
+    let fresh = step.is_some_and(|s| s > sessions.last_totp_step);
+    if !(pw_ok && user_ok && fresh) {
+        sessions.record_failure(ip);
+        tracing::warn!(%ip, "failed login");
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid username, password or code",
+        ));
+    }
+    sessions.last_totp_step = step.unwrap_or(0);
+    sessions.record_success(ip);
+    let token = sessions.create();
+    tracing::info!(%ip, "admin logged in");
+    let mut res = Json(json!({ "username": admin.username })).into_response();
+    res.headers_mut().insert(
+        header::SET_COOKIE,
+        cookie_header(&app, &token, auth::SESSION_MAX.as_secs()),
+    );
+    Ok(res)
+}
+
+async fn logout(AxState(app): AxState<Shared>, headers: HeaderMap) -> Response {
+    if let Some(t) = session_token(&headers) {
+        app.sessions.lock().await.revoke(&t);
+    }
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    res.headers_mut()
+        .insert(header::SET_COOKIE, cookie_header(&app, "", 0));
+    res
+}
+
+async fn me(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await;
+    let user = st
+        .admin
+        .as_ref()
+        .map(|a| a.username.clone())
+        .unwrap_or_default();
+    Ok(Json(json!({ "username": user })))
+}
+
+#[derive(Deserialize)]
+struct PasswordReq {
+    current: String,
+    new: String,
+    code: String,
+}
+
+async fn change_password(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(req): Json<PasswordReq>,
+) -> ApiResult<StatusCode> {
+    guard(&app, &method, &headers).await?;
+    auth::check_password_strength(&req.new)?;
+    let mut st = app.state.lock().await;
+    let admin = st
+        .admin
+        .clone()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no admin"))?;
+    if !auth::verify_password(&req.current, &admin.password_hash)
+        || auth::verify_totp(&admin.totp_secret, &req.code, state::now()).is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "wrong password or code",
+        ));
+    }
+    let mut new = st.clone();
+    if let Some(a) = new.admin.as_mut() {
+        a.password_hash = auth::hash_password(&req.new)?;
+    }
+    new.save(&app.state_path)?;
+    *st = new;
+    app.sessions.lock().await.revoke_all();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// --- Handlers: status ------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct PeerView {
+    name: String,
+    ip: String,
+    public_key: String,
+    mode: TunnelMode,
+    split_networks: Vec<String>,
+    dns: String,
+    enabled: bool,
+    has_psk: bool,
+    created_at: u64,
+    online: bool,
+    latest_handshake: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    endpoint: Option<String>,
+}
+
+fn peer_view(p: &Peer, stats: &std::collections::HashMap<String, wg::PeerStats>) -> PeerView {
+    let s = stats.get(&p.public_key).cloned().unwrap_or_default();
+    let now = state::now();
+    PeerView {
+        name: p.name.clone(),
+        ip: p.ip.to_string(),
+        public_key: p.public_key.clone(),
+        mode: p.mode,
+        split_networks: p.split_networks.iter().map(|n| n.to_string()).collect(),
+        dns: p.dns.clone(),
+        enabled: p.enabled,
+        has_psk: p.preshared_key.is_some(),
+        created_at: p.created_at,
+        online: p.enabled
+            && s.latest_handshake > 0
+            && now.saturating_sub(s.latest_handshake) < ONLINE_WINDOW,
+        latest_handshake: s.latest_handshake,
+        rx_bytes: s.rx_bytes,
+        tx_bytes: s.tx_bytes,
+        endpoint: s.endpoint,
+    }
+}
+
+async fn status(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await.clone();
+    let s = &st.settings;
+    let (net, up, stats) = tokio::task::block_in_place(|| {
+        (
+            system::detect_net(&app.sys, s),
+            system::interface_up(&app.sys, &s.interface),
+            system::peer_stats(&app.sys, &s.interface),
+        )
+    });
+    let views: Vec<PeerView> = st.peers.iter().map(|p| peer_view(p, &stats)).collect();
+    let report = app.last_report.lock().await.clone();
+    let forwarding = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "interface": s.interface,
+        "up": up,
+        "public_key": st.server_public_key,
+        "endpoint": s.endpoint,
+        "listen_port": s.listen_port,
+        "vpn_cidr": s.vpn_cidr.trunc().to_string(),
+        "server_ip": s.server_ip().to_string(),
+        "nat": s.nat,
+        "firewall": report.as_ref().map(|r| format!("{:?}", r.backend).to_lowercase()),
+        "warnings": report.map(|r| r.warnings).unwrap_or_default(),
+        "wan_interface": net.wan_interface,
+        "lan_ip": net.lan_ip,
+        "route_hint": system::route_hint(s, &net.lan_ip),
+        "forwarding": forwarding,
+        "apply_enabled": app.apply_enabled,
+        "peers_total": views.len(),
+        "peers_online": views.iter().filter(|v| v.online).count(),
+    })))
+}
+
+// --- Handlers: peers ------------------------------------------------------------------------
+
+async fn list_peers(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<PeerView>>> {
+    guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await.clone();
+    let stats =
+        tokio::task::block_in_place(|| system::peer_stats(&app.sys, &st.settings.interface));
+    Ok(Json(
+        st.peers.iter().map(|p| peer_view(p, &stats)).collect(),
+    ))
+}
+
+async fn get_peer(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<Json<PeerView>> {
+    guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await.clone();
+    let p = st.peer(&name).ok_or_else(not_found)?;
+    let stats =
+        tokio::task::block_in_place(|| system::peer_stats(&app.sys, &st.settings.interface));
+    Ok(Json(peer_view(p, &stats)))
+}
+
+fn not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "client not found")
+}
+
+#[derive(Deserialize)]
+pub struct PeerInput {
+    pub name: Option<String>,
+    pub mode: Option<TunnelMode>,
+    pub split_networks: Option<Vec<String>>,
+    pub dns: Option<String>,
+    pub preshared_key: Option<bool>,
+    pub enabled: Option<bool>,
+}
+
+pub fn parse_networks(list: &[String]) -> Result<Vec<Ipv4Net>> {
+    let mut out = Vec::new();
+    for raw in list.iter().flat_map(|s| s.split(',')) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let net: Ipv4Net = raw
+            .parse()
+            .or_else(|_| raw.parse::<std::net::Ipv4Addr>().map(Ipv4Net::from))
+            .with_context(|| format!("invalid network {raw:?} (expected e.g. 192.168.1.0/24)"))?;
+        let net = net.trunc();
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    Ok(out)
+}
+
+pub fn validate_dns(dns: &str) -> Result<String> {
+    let parts: Vec<&str> = dns
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for p in &parts {
+        if p.parse::<IpAddr>().is_err() {
+            bail!("invalid DNS server {p:?}");
+        }
+    }
+    Ok(parts.join(", "))
+}
+
+/// Build a new peer from user input (shared by the API and the CLI).
+pub fn new_peer(st: &State, input: &PeerInput) -> Result<Peer> {
+    let name = input.name.clone().unwrap_or_default();
+    state::validate_peer_name(&name)?;
+    if st.peer(&name).is_some() {
+        bail!("a client named {name:?} already exists");
+    }
+    let mode = input.mode.unwrap_or(TunnelMode::Full);
+    let split_networks = parse_networks(input.split_networks.as_deref().unwrap_or_default())?;
+    if mode == TunnelMode::Split && split_networks.is_empty() {
+        bail!("split tunnel needs at least one network");
+    }
+    let dns = validate_dns(input.dns.as_deref().unwrap_or(&st.settings.default_dns))?;
+    let kp = wg::generate_keypair();
+    Ok(Peer {
+        name,
+        ip: st.allocate_ip()?,
+        private_key: kp.private,
+        public_key: kp.public,
+        preshared_key: input.preshared_key.unwrap_or(true).then(wg::generate_psk),
+        mode,
+        split_networks,
+        dns,
+        enabled: input.enabled.unwrap_or(true),
+        created_at: state::now(),
+    })
+}
+
+/// Apply `new` to the host and persist it; roll back the host on failure.
+async fn commit(app: &App, current: &mut State, new: State) -> ApiResult<()> {
+    if app.apply_enabled {
+        let res = tokio::task::block_in_place(|| system::apply(&app.sys, &new));
+        match res {
+            Ok(report) => *app.last_report.lock().await = Some(report),
+            Err(e) => {
+                let _ = tokio::task::block_in_place(|| system::apply(&app.sys, current));
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("apply failed, changes rolled back: {e:#}"),
+                ));
+            }
+        }
+    }
+    new.save(&app.state_path)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    *current = new;
+    Ok(())
+}
+
+async fn create_peer(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(input): Json<PeerInput>,
+) -> ApiResult<(StatusCode, Json<PeerView>)> {
+    guard(&app, &method, &headers).await?;
+    let mut st = app.state.lock().await;
+    let peer = new_peer(&st, &input)?;
+    let mut new = st.clone();
+    new.peers.push(peer.clone());
+    commit(&app, &mut st, new).await?;
+    tracing::info!(name = %peer.name, ip = %peer.ip, "client created");
+    Ok((
+        StatusCode::CREATED,
+        Json(peer_view(&peer, &Default::default())),
+    ))
+}
+
+async fn update_peer(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+    Json(input): Json<PeerInput>,
+) -> ApiResult<Json<PeerView>> {
+    guard(&app, &method, &headers).await?;
+    let mut st = app.state.lock().await;
+    let mut new = st.clone();
+    let p = new.peer_mut(&name).ok_or_else(not_found)?;
+    if let Some(mode) = input.mode {
+        p.mode = mode;
+    }
+    if let Some(nets) = &input.split_networks {
+        p.split_networks = parse_networks(nets)?;
+    }
+    if p.mode == TunnelMode::Split && p.split_networks.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "split tunnel needs at least one network",
+        ));
+    }
+    if let Some(dns) = &input.dns {
+        p.dns = validate_dns(dns)?;
+    }
+    if let Some(enabled) = input.enabled {
+        p.enabled = enabled;
+    }
+    if let Some(psk) = input.preshared_key {
+        match (psk, p.preshared_key.is_some()) {
+            (true, false) => p.preshared_key = Some(wg::generate_psk()),
+            (false, true) => p.preshared_key = None,
+            _ => {}
+        }
+    }
+    let view = peer_view(p, &Default::default());
+    commit(&app, &mut st, new).await?;
+    Ok(Json(view))
+}
+
+async fn delete_peer(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<StatusCode> {
+    guard(&app, &method, &headers).await?;
+    let mut st = app.state.lock().await;
+    if st.peer(&name).is_none() {
+        return Err(not_found());
+    }
+    let mut new = st.clone();
+    new.peers.retain(|p| p.name != name);
+    commit(&app, &mut st, new).await?;
+    tracing::info!(%name, "client revoked");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rotate_peer(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<Json<PeerView>> {
+    guard(&app, &method, &headers).await?;
+    let mut st = app.state.lock().await;
+    let mut new = st.clone();
+    let p = new.peer_mut(&name).ok_or_else(not_found)?;
+    let kp = wg::generate_keypair();
+    p.private_key = kp.private;
+    p.public_key = kp.public;
+    if p.preshared_key.is_some() {
+        p.preshared_key = Some(wg::generate_psk());
+    }
+    let view = peer_view(p, &Default::default());
+    commit(&app, &mut st, new).await?;
+    Ok(Json(view))
+}
+
+async fn peer_config(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<Response> {
+    guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await;
+    let p = st.peer(&name).ok_or_else(not_found)?;
+    let conf = wg::render_client_conf(&st, p);
+    let disposition = format!("attachment; filename=\"{}.conf\"", p.name);
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        conf,
+    )
+        .into_response())
+}
+
+async fn peer_qr(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<Response> {
+    guard(&app, &method, &headers).await?;
+    let st = app.state.lock().await;
+    let p = st.peer(&name).ok_or_else(not_found)?;
+    let conf = wg::render_client_conf(&st, p);
+    let svg = qrcode::QrCode::new(conf.as_bytes())
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(280, 280)
+        .build();
+    Ok(([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response())
+}
+
+// --- Handlers: settings ---------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SettingsInput {
+    endpoint: Option<String>,
+    listen_port: Option<u16>,
+    vpn_cidr: Option<String>,
+    nat: Option<bool>,
+    firewall: Option<state::FirewallBackend>,
+    wan_interface: Option<String>,
+    default_dns: Option<String>,
+    split_presets: Option<Vec<String>>,
+    mtu: Option<u16>,
+    keepalive: Option<u16>,
+}
+
+async fn get_settings(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Json<state::Settings>> {
+    guard(&app, &method, &headers).await?;
+    Ok(Json(app.state.lock().await.settings.clone()))
+}
+
+async fn put_settings(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Json(input): Json<SettingsInput>,
+) -> ApiResult<Json<state::Settings>> {
+    guard(&app, &method, &headers).await?;
+    let mut st = app.state.lock().await;
+    let mut new = st.clone();
+    apply_settings(&mut new, input)?;
+    commit(&app, &mut st, new).await?;
+    Ok(Json(st.settings.clone()))
+}
+
+fn apply_settings(st: &mut State, i: SettingsInput) -> Result<()> {
+    let s = &mut st.settings;
+    if let Some(e) = i.endpoint {
+        let e = e.trim().to_string();
+        if e.is_empty() || e.contains(char::is_whitespace) || e.contains('/') {
+            bail!("invalid endpoint");
+        }
+        s.endpoint = e;
+    }
+    if let Some(p) = i.listen_port {
+        if p == 0 {
+            bail!("invalid port");
+        }
+        s.listen_port = p;
+    }
+    if let Some(c) = i.vpn_cidr {
+        let net: Ipv4Net = c.trim().parse().context("invalid VPN network")?;
+        let net = net.trunc();
+        if net.prefix_len() > 30 {
+            bail!("VPN network too small (max /30)");
+        }
+        let server = net.hosts().next().unwrap_or(net.network());
+        for p in &st.peers {
+            if !net.contains(&p.ip) || p.ip == server {
+                bail!("client {} ({}) does not fit in {net}", p.name, p.ip);
+            }
+        }
+        st.settings.vpn_cidr = net;
+    }
+    let s = &mut st.settings;
+    if let Some(n) = i.nat {
+        s.nat = n;
+    }
+    if let Some(f) = i.firewall {
+        s.firewall = f;
+    }
+    if let Some(w) = i.wan_interface {
+        let w = w.trim().to_string();
+        if !w
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c))
+            || w.len() > 15
+        {
+            bail!("invalid interface name");
+        }
+        s.wan_interface = w;
+    }
+    if let Some(d) = i.default_dns {
+        s.default_dns = validate_dns(&d)?;
+    }
+    if let Some(p) = i.split_presets {
+        s.split_presets = parse_networks(&p)?;
+    }
+    if let Some(m) = i.mtu {
+        if !(1280..=9000).contains(&m) {
+            bail!("MTU must be between 1280 and 9000");
+        }
+        s.mtu = m;
+    }
+    if let Some(k) = i.keepalive {
+        s.keepalive = k;
+    }
+    Ok(())
+}
+
+// --- Server ---------------------------------------------------------------------------------
+
+pub struct ServeOptions {
+    pub listen: SocketAddr,
+    pub tls: Option<(PathBuf, PathBuf)>,
+    pub apply: bool,
+    pub dry_run: bool,
+}
+
+pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
+    let st = State::load(&state_path)?;
+    if st.admin.is_none() {
+        bail!("no admin account: run `cursus init` first");
+    }
+    let sys = Sys::new(opts.dry_run);
+    let mut report = None;
+    if opts.apply {
+        let r = system::apply(&sys, &st).context("cannot configure WireGuard")?;
+        for w in &r.warnings {
+            tracing::warn!("{w}");
+        }
+        tracing::info!(backend = ?r.backend, wan = %r.wan_interface, nat = st.settings.nat, "network configured");
+        report = Some(r);
+    }
+    let app = Arc::new(App {
+        state: Mutex::new(st),
+        state_path,
+        sys,
+        sessions: Mutex::new(Sessions::default()),
+        secure_cookie: opts.tls.is_some(),
+        apply_enabled: opts.apply,
+        last_report: Mutex::new(report),
+    });
+    let router = router(app).into_make_service_with_connect_info::<SocketAddr>();
+    match opts.tls {
+        Some((cert, key)) => {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .with_context(|| format!("cannot load TLS files {}", cert.display()))?;
+            tracing::info!("web interface on https://{}", opts.listen);
+            axum_server::bind_rustls(opts.listen, cfg)
+                .serve(router)
+                .await?;
+        }
+        None => {
+            tracing::warn!("TLS disabled: only use behind a TLS reverse proxy");
+            tracing::info!("web interface on http://{}", opts.listen);
+            let listener = tokio::net::TcpListener::bind(opts.listen).await?;
+            axum::serve(listener, router).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Create a self-signed certificate if none exists yet.
+pub fn ensure_self_signed(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+    names: Vec<String>,
+) -> Result<()> {
+    if cert.exists() && key.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = cert.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let ck = rcgen::generate_simple_self_signed(names).context("certificate generation failed")?;
+    std::fs::write(cert, ck.cert.pem())?;
+    state::write_private(key, &ck.key_pair.serialize_pem())?;
+    tracing::info!("self-signed certificate created: {}", cert.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks_are_parsed_normalized_and_deduped() {
+        let nets = parse_networks(&[
+            "192.168.1.7/24, 10.1.0.0/16".into(),
+            "192.168.1.0/24".into(),
+            "8.8.8.8".into(),
+        ])
+        .unwrap();
+        let s: Vec<String> = nets.iter().map(|n| n.to_string()).collect();
+        assert_eq!(s, ["192.168.1.0/24", "10.1.0.0/16", "8.8.8.8/32"]);
+        assert!(parse_networks(&["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn dns_validation() {
+        assert_eq!(
+            validate_dns(" 1.1.1.1 ,9.9.9.9").unwrap(),
+            "1.1.1.1, 9.9.9.9"
+        );
+        assert_eq!(validate_dns("").unwrap(), "");
+        assert!(validate_dns("1.1.1.1; rm -rf /").is_err());
+    }
+
+    #[test]
+    fn new_peer_rules() {
+        let kp = wg::generate_keypair();
+        let mut st = State::new(kp.private, kp.public, state::Settings::default());
+        let mut input = PeerInput {
+            name: Some("marc".into()),
+            mode: Some(TunnelMode::Split),
+            split_networks: Some(vec![]),
+            dns: None,
+            preshared_key: None,
+            enabled: None,
+        };
+        assert!(new_peer(&st, &input).is_err(), "split without networks");
+        input.split_networks = Some(vec!["192.168.40.0/24".into()]);
+        let p = new_peer(&st, &input).unwrap();
+        assert_eq!(p.ip.to_string(), "10.0.0.2");
+        assert!(p.preshared_key.is_some());
+        assert_eq!(p.dns, "1.1.1.1");
+        st.peers.push(p);
+        assert!(new_peer(&st, &input).is_err(), "duplicate name");
+    }
+
+    #[test]
+    fn settings_refuse_cidr_that_drops_clients() {
+        let kp = wg::generate_keypair();
+        let mut st = State::new(kp.private, kp.public, state::Settings::default());
+        let input = PeerInput {
+            name: Some("a".into()),
+            mode: None,
+            split_networks: None,
+            dns: None,
+            preshared_key: Some(false),
+            enabled: None,
+        };
+        st.peers.push(new_peer(&st, &input).unwrap());
+        let change = |c: &str| SettingsInput {
+            endpoint: None,
+            listen_port: None,
+            vpn_cidr: Some(c.into()),
+            nat: None,
+            firewall: None,
+            wan_interface: None,
+            default_dns: None,
+            split_presets: None,
+            mtu: None,
+            keepalive: None,
+        };
+        assert!(apply_settings(&mut st.clone(), change("10.8.0.0/24")).is_err());
+        assert!(apply_settings(&mut st, change("10.0.0.0/16")).is_ok());
+        assert_eq!(st.settings.vpn_cidr.to_string(), "10.0.0.0/16");
+    }
+}

@@ -1,0 +1,456 @@
+"use strict";
+
+// --- Helpers -------------------------------------------------------------------
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+class ApiError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+async function api(method, path, body) {
+  const opts = { method, credentials: "same-origin", headers: { "X-Cursus": "1" } };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  if (res.status === 401 && path !== "/api/login") {
+    showLogin();
+    throw new ApiError(401, "Session expirée");
+  }
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).error || msg; } catch { /* not JSON */ }
+    throw new ApiError(res.status, msg);
+  }
+  if (res.status === 204) return null;
+  const type = res.headers.get("content-type") || "";
+  return type.includes("json") ? res.json() : res.text();
+}
+
+function toast(msg, error = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (error ? " error" : "");
+  el.textContent = msg;
+  $("#toasts").append(el);
+  setTimeout(() => el.remove(), error ? 6000 : 3500);
+}
+
+function bytes(n) {
+  if (!n) return "0 o";
+  const u = ["o", "Ko", "Mo", "Go", "To"];
+  const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), u.length - 1);
+  return (n / 1024 ** i).toFixed(i ? 1 : 0) + " " + u[i];
+}
+
+function ago(ts) {
+  if (!ts) return "jamais";
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (s < 60) return `il y a ${s} s`;
+  if (s < 3600) return `il y a ${Math.floor(s / 60)} min`;
+  if (s < 86400) return `il y a ${Math.floor(s / 3600)} h`;
+  return `il y a ${Math.floor(s / 86400)} j`;
+}
+
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Copié dans le presse-papiers");
+  } catch {
+    toast("Copie impossible (contexte non sécurisé ?)", true);
+  }
+}
+
+function setBusy(form, busy) {
+  $$("button", form).forEach((b) => (b.disabled = busy));
+}
+
+// --- State ---------------------------------------------------------------------
+
+const ui = { peers: [], settings: null, status: null, editing: null, timer: null };
+
+// --- Auth ----------------------------------------------------------------------
+
+function showLogin() {
+  clearInterval(ui.timer);
+  $("#app").classList.add("hidden");
+  $("#login").classList.remove("hidden");
+  $("#login-form [name=username]").focus();
+}
+
+async function showApp(username) {
+  $("#login").classList.add("hidden");
+  $("#app").classList.remove("hidden");
+  $("#whoami").textContent = username;
+  await loadSettings();
+  route();
+  clearInterval(ui.timer);
+  ui.timer = setInterval(refresh, 5000);
+}
+
+$("#login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  $("#login-error").textContent = "";
+  setBusy(f, true);
+  try {
+    const r = await api("POST", "/api/login", {
+      username: f.username.value.trim(),
+      password: f.password.value,
+      code: f.code.value.trim(),
+    });
+    f.reset();
+    await showApp(r.username);
+  } catch (err) {
+    $("#login-error").textContent = err.message;
+    f.code.value = "";
+    f.code.focus();
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+$("#login-form [name=code]").addEventListener("input", (e) => {
+  e.target.value = e.target.value.replace(/\D/g, "").slice(0, 6);
+});
+
+async function logout() {
+  try { await api("POST", "/api/logout"); } catch { /* ignore */ }
+  showLogin();
+}
+
+// --- Routing -------------------------------------------------------------------
+
+const VIEWS = ["dashboard", "clients", "settings", "account"];
+
+function route() {
+  const view = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "dashboard";
+  VIEWS.forEach((v) => $(`#view-${v}`).classList.toggle("hidden", v !== view));
+  $$(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
+  if (view === "settings") fillSettings();
+  refresh();
+}
+window.addEventListener("hashchange", route);
+
+async function refresh() {
+  if ($("#app").classList.contains("hidden")) return;
+  try {
+    const [status, peers] = await Promise.all([api("GET", "/api/status"), api("GET", "/api/peers")]);
+    ui.status = status;
+    ui.peers = peers;
+    renderDashboard();
+    renderClients();
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, true);
+  }
+}
+
+// --- Dashboard -----------------------------------------------------------------
+
+function renderDashboard() {
+  const s = ui.status;
+  if (!s) return;
+  $("#st-online").textContent = `${s.peers_online} / ${s.peers_total}`;
+  $("#st-iface").innerHTML = `${esc(s.interface)} <span class="badge ${s.up ? "full" : "disabled"}">${s.up ? "actif" : "inactif"}</span>`;
+  $("#st-mode").textContent = s.nat ? "NAT" : "Routé";
+  $("#st-endpoint").textContent = `${s.endpoint}:${s.listen_port}`;
+  $("#st-cidr").textContent = s.vpn_cidr;
+  $("#st-server-ip").textContent = s.server_ip;
+  $("#st-wan").textContent = s.wan_interface || "non détectée";
+  $("#st-lan").textContent = s.lan_ip || "non détectée";
+  $("#st-fw").textContent = s.firewall || (s.apply_enabled ? "–" : "non géré (mode démo)");
+  $("#st-fwd").textContent = s.forwarding ? "activé" : "désactivé";
+  $("#st-pubkey").textContent = s.public_key;
+
+  const warnings = [...(s.warnings || [])];
+  if (!s.apply_enabled) warnings.push("Mode démo : la configuration réseau n'est pas appliquée (--no-apply).");
+  $("#st-warnings").innerHTML = warnings.map((w) => `<div class="callout warn">⚠ ${esc(w)}</div>`).join("");
+
+  $("#routing-explain").innerHTML = s.nat
+    ? `<p>Mode <strong>NAT</strong> : les clients sortent avec l'IP du serveur
+         (<span class="mono">${esc(s.lan_ip || "?")}</span>). Vos règles de pare-feu ne peuvent pas distinguer les clients.</p>
+       <p class="muted spaced">Désactivez le NAT dans les paramètres pour conserver l'IP de chaque client.</p>`
+    : `<p>Mode <strong>routé</strong> : chaque client sort avec son IP VPN
+         (<span class="mono">${esc(s.vpn_cidr)}</span>). Vos règles pfSense peuvent cibler chaque client.</p>
+       <div class="callout">
+         <div class="row"><span class="muted">Route statique à créer sur votre routeur</span>
+           <button class="btn btn-ghost btn-xs" data-action="copy" data-copy="${esc(s.route_hint)}">Copier</button></div>
+         <code>${esc(s.route_hint)}</code>
+       </div>
+       <ol class="steps">
+         <li>pfSense : <em>System › Routing › Gateways</em>, ajoutez une passerelle <span class="mono">${esc(s.lan_ip || "IP LAN du serveur")}</span>.</li>
+         <li><em>System › Routing › Static Routes</em> : réseau <span class="mono">${esc(s.vpn_cidr)}</span> via cette passerelle.</li>
+         <li>Pour l'accès Internet en tunnel complet, le NAT sortant automatique de pfSense couvre ce réseau.</li>
+       </ol>`;
+}
+
+// --- Clients -------------------------------------------------------------------
+
+function renderClients() {
+  const q = $("#client-search").value.trim().toLowerCase();
+  const rows = ui.peers.filter((p) => !q || p.name.toLowerCase().includes(q) || p.ip.includes(q));
+  $("#clients-empty").classList.toggle("hidden", ui.peers.length > 0);
+  $("#clients-body").innerHTML = rows
+    .map((p) => {
+      const dot = !p.enabled ? "off" : p.online ? "on" : "";
+      const mode = p.mode === "full"
+        ? `<span class="badge full">Complet</span>`
+        : `<span class="badge split">Partiel</span><span class="sub mono">${esc(p.split_networks.join(", "))}</span>`;
+      const n = esc(p.name);
+      return `<tr>
+        <td><div class="client-name"><span class="dot ${dot}"></span><div>${n}
+          ${p.enabled ? "" : `<span class="badge disabled">désactivé</span>`}
+          <span class="sub">${p.endpoint ? esc(p.endpoint) : "aucune connexion"}</span></div></div></td>
+        <td class="mono">${esc(p.ip)}</td>
+        <td>${mode}</td>
+        <td>${ago(p.latest_handshake)}</td>
+        <td><span class="sub">↓ ${bytes(p.rx_bytes)}</span><span class="sub">↑ ${bytes(p.tx_bytes)}</span></td>
+        <td class="right">
+          <button class="btn btn-ghost btn-sm" data-action="show-config" data-name="${n}">Config</button>
+          <button class="btn btn-ghost btn-sm" data-action="edit-client" data-name="${n}">Modifier</button>
+          <button class="btn btn-ghost btn-sm" data-action="toggle-client" data-name="${n}">${p.enabled ? "Désactiver" : "Activer"}</button>
+          <button class="btn btn-ghost btn-sm" data-action="rotate-client" data-name="${n}">Clés</button>
+          <button class="btn btn-danger btn-sm" data-action="delete-client" data-name="${n}">Révoquer</button>
+        </td></tr>`;
+    })
+    .join("");
+}
+$("#client-search").addEventListener("input", renderClients);
+
+function renderPresetChips(selected = []) {
+  const presets = ui.settings?.split_presets || [];
+  $("#preset-chips").innerHTML = presets.length
+    ? presets.map((n) => `<label class="chip"><input type="checkbox" value="${esc(n)}" ${selected.includes(n) ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")
+    : `<span class="muted">Aucun réseau prédéfini (voir Paramètres).</span>`;
+}
+
+function updateSplitBox() {
+  const split = $("#client-form").mode.value === "split";
+  $("#split-box").classList.toggle("hidden", !split);
+}
+$$("#client-form [name=mode]").forEach((r) => r.addEventListener("change", updateSplitBox));
+
+function openClientDialog(peer) {
+  const f = $("#client-form");
+  f.reset();
+  ui.editing = peer?.name || null;
+  $("#client-error").textContent = "";
+  $("#client-dialog-title").textContent = peer ? `Modifier ${peer.name}` : "Nouveau client";
+  $("#client-submit").textContent = peer ? "Enregistrer" : "Créer";
+  f.name.disabled = !!peer;
+  $$(".edit-only", f).forEach((el) => el.classList.toggle("hidden", !peer));
+  const presets = ui.settings?.split_presets || [];
+  if (peer) {
+    f.name.value = peer.name;
+    f.mode.value = peer.mode;
+    f.dns.value = peer.dns;
+    f.preshared_key.checked = peer.has_psk;
+    f.enabled.checked = peer.enabled;
+    f.custom_networks.value = peer.split_networks.filter((n) => !presets.includes(n)).join(", ");
+    renderPresetChips(peer.split_networks);
+  } else {
+    f.dns.value = ui.settings?.default_dns || "";
+    renderPresetChips(presets.slice(0, 1));
+  }
+  updateSplitBox();
+  $("#client-dialog").showModal();
+  (peer ? f.dns : f.name).focus();
+}
+
+$("#client-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const nets = $$("#preset-chips input:checked").map((i) => i.value);
+  f.custom_networks.value.split(",").map((s) => s.trim()).filter(Boolean).forEach((n) => nets.push(n));
+  const body = {
+    mode: f.mode.value,
+    split_networks: nets,
+    dns: f.dns.value.trim(),
+    preshared_key: f.preshared_key.checked,
+  };
+  setBusy(f, true);
+  $("#client-error").textContent = "";
+  try {
+    if (ui.editing) {
+      body.enabled = f.enabled.checked;
+      await api("PATCH", `/api/peers/${encodeURIComponent(ui.editing)}`, body);
+      $("#client-dialog").close();
+      toast("Client mis à jour");
+    } else {
+      body.name = f.name.value.trim();
+      const p = await api("POST", "/api/peers", body);
+      $("#client-dialog").close();
+      toast(`Client ${p.name} créé (${p.ip})`);
+      showConfig(p.name);
+    }
+    refresh();
+  } catch (err) {
+    $("#client-error").textContent = err.message;
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+async function showConfig(name) {
+  const base = `/api/peers/${encodeURIComponent(name)}`;
+  $("#config-title").textContent = `Configuration de ${name}`;
+  $("#config-qr").src = `${base}/qr?t=${Date.now()}`;
+  $("#config-download").href = `${base}/config`;
+  $("#config-download").setAttribute("download", `${name}.conf`);
+  $("#config-text").textContent = "Chargement…";
+  $("#config-dialog").showModal();
+  try {
+    $("#config-text").textContent = await api("GET", `${base}/config`);
+  } catch (err) {
+    $("#config-text").textContent = err.message;
+  }
+}
+
+function confirmDialog(title, text, okLabel = "Confirmer") {
+  return new Promise((resolve) => {
+    const d = $("#confirm-dialog");
+    $("#confirm-title").textContent = title;
+    $("#confirm-text").textContent = text;
+    const ok = $("#confirm-ok");
+    ok.textContent = okLabel;
+    const done = (v) => { d.close(); ok.onclick = null; d.onclose = null; resolve(v); };
+    ok.onclick = () => done(true);
+    d.onclose = () => resolve(false);
+    d.showModal();
+  });
+}
+
+async function peerAction(action, name) {
+  const p = ui.peers.find((x) => x.name === name);
+  const path = `/api/peers/${encodeURIComponent(name)}`;
+  try {
+    if (action === "toggle-client") {
+      await api("PATCH", path, { enabled: !p.enabled });
+      toast(p.enabled ? `${name} désactivé` : `${name} activé`);
+    } else if (action === "rotate-client") {
+      if (!(await confirmDialog("Régénérer les clés ?", `L'ancienne configuration de ${name} cessera de fonctionner immédiatement. Il faudra réimporter la nouvelle.`, "Régénérer"))) return;
+      await api("POST", `${path}/rotate`);
+      toast("Nouvelles clés générées");
+      showConfig(name);
+    } else if (action === "delete-client") {
+      if (!(await confirmDialog("Révoquer ce client ?", `${name} perdra immédiatement l'accès au VPN et sa configuration sera supprimée.`, "Révoquer"))) return;
+      await api("DELETE", path);
+      toast(`${name} révoqué`);
+    }
+    refresh();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// --- Settings ------------------------------------------------------------------
+
+async function loadSettings() {
+  ui.settings = await api("GET", "/api/settings");
+}
+
+function fillSettings() {
+  const s = ui.settings;
+  const f = $("#settings-form");
+  if (!s) return;
+  f.endpoint.value = s.endpoint;
+  f.listen_port.value = s.listen_port;
+  f.vpn_cidr.value = s.vpn_cidr;
+  f.default_dns.value = s.default_dns;
+  f.split_presets.value = s.split_presets.join("\n");
+  f.nat.checked = s.nat;
+  f.firewall.value = s.firewall;
+  f.wan_interface.value = s.wan_interface;
+  f.mtu.value = s.mtu;
+  f.keepalive.value = s.keepalive;
+  $("#settings-error").textContent = "";
+}
+
+$("#settings-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const body = {
+    endpoint: f.endpoint.value.trim(),
+    listen_port: Number(f.listen_port.value),
+    vpn_cidr: f.vpn_cidr.value.trim(),
+    default_dns: f.default_dns.value.trim(),
+    split_presets: f.split_presets.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+    nat: f.nat.checked,
+    firewall: f.firewall.value,
+    wan_interface: f.wan_interface.value.trim(),
+    mtu: Number(f.mtu.value),
+    keepalive: Number(f.keepalive.value),
+  };
+  const portChanged = ui.settings && body.listen_port !== ui.settings.listen_port;
+  setBusy(f, true);
+  try {
+    ui.settings = await api("PUT", "/api/settings", body);
+    fillSettings();
+    toast(portChanged || body.endpoint !== ui.status?.endpoint
+      ? "Paramètres appliqués. Pensez à redistribuer les configurations clients."
+      : "Paramètres appliqués");
+    refresh();
+  } catch (err) {
+    $("#settings-error").textContent = err.message;
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+// --- Account -------------------------------------------------------------------
+
+$("#password-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  $("#password-error").textContent = "";
+  if (f.new.value !== f.confirm.value) {
+    $("#password-error").textContent = "Les mots de passe ne correspondent pas.";
+    return;
+  }
+  setBusy(f, true);
+  try {
+    await api("POST", "/api/account/password", { current: f.current.value, new: f.new.value, code: f.code.value.trim() });
+    f.reset();
+    toast("Mot de passe changé, reconnectez-vous.");
+    showLogin();
+  } catch (err) {
+    $("#password-error").textContent = err.message;
+  } finally {
+    setBusy(f, false);
+  }
+});
+
+// --- Global actions (event delegation, CSP-friendly) ------------------------------
+
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  const { action, name } = el.dataset;
+  switch (action) {
+    case "logout": logout(); break;
+    case "new-client": openClientDialog(null); break;
+    case "edit-client": openClientDialog(ui.peers.find((p) => p.name === name)); break;
+    case "show-config": showConfig(name); break;
+    case "toggle-client":
+    case "rotate-client":
+    case "delete-client": peerAction(action, name); break;
+    case "close-dialog": el.closest("dialog").close(); break;
+    case "copy": copy(el.dataset.copy ?? $(`#${el.dataset.copyFrom}`).textContent); break;
+  }
+});
+
+// --- Boot ------------------------------------------------------------------------
+
+(async () => {
+  try {
+    const me = await api("GET", "/api/me");
+    await showApp(me.username);
+  } catch {
+    showLogin();
+  }
+})();

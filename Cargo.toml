@@ -1,0 +1,42 @@
+[package]
+name = "cursus"
+version = "0.1.0"
+edition = "2021"
+description = "WireGuard server manager with a 2FA-protected web interface"
+license = "MIT"
+repository = "https://github.com/Asashi-Git/Cursus"
+rust-version = "1.80"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = "0.8"
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+data-encoding = "2"
+hex = "0.4"
+hmac = "0.12"
+ipnet = { version = "2", features = ["serde"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+rpassword = "7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"
+panic = "abort"

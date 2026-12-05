@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Cursus</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <!-- Login -->
+  <main id="login" class="login hidden">
+    <form id="login-form" class="login-card" autocomplete="on">
+      <div class="brand brand-lg">
+        <img src="/logo.svg" alt="" width="44" height="44">
+        <div>
+          <h1>Cursus</h1>
+          <p class="muted">Relais réservés aux porteurs de laissez-passer</p>
+        </div>
+      </div>
+      <label>Utilisateur
+        <input name="username" autocomplete="username" required autofocus>
+      </label>
+      <label>Mot de passe
+        <input name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <label>Code d'authentification
+        <input name="code" class="otp" inputmode="numeric" autocomplete="one-time-code"
+               pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
+      </label>
+      <p id="login-error" class="form-error" role="alert"></p>
+      <button class="btn btn-primary btn-block" type="submit">Se connecter</button>
+    </form>
+  </main>
+
+  <!-- Application -->
+  <div id="app" class="shell hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="/logo.svg" alt="" width="34" height="34">
+        <span>Cursus</span>
+      </div>
+      <nav>
+        <a href="#dashboard" data-view="dashboard"><span class="ico">◈</span>Tableau de bord</a>
+        <a href="#clients" data-view="clients"><span class="ico">◎</span>Clients</a>
+        <a href="#settings" data-view="settings"><span class="ico">⚙</span>Paramètres</a>
+        <a href="#account" data-view="account"><span class="ico">◐</span>Compte</a>
+      </nav>
+      <div class="sidebar-foot">
+        <span id="whoami" class="muted"></span>
+        <button class="btn btn-ghost btn-sm" data-action="logout">Déconnexion</button>
+      </div>
+    </aside>
+
+    <main class="content">
+      <!-- Dashboard -->
+      <section id="view-dashboard" class="view">
+        <header class="page-head">
+          <div><h2>Tableau de bord</h2><p class="muted">État du relais WireGuard</p></div>
+        </header>
+        <div class="stats">
+          <div class="card stat"><span class="stat-label">Clients en ligne</span><strong id="st-online">–</strong></div>
+          <div class="card stat"><span class="stat-label">Interface</span><strong id="st-iface">–</strong></div>
+          <div class="card stat"><span class="stat-label">Mode de sortie</span><strong id="st-mode">–</strong></div>
+          <div class="card stat"><span class="stat-label">Point d'accès</span><strong id="st-endpoint" class="mono">–</strong></div>
+        </div>
+        <div id="st-warnings"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Routage des clients</h3>
+            <div id="routing-explain"></div>
+          </div>
+          <div class="card">
+            <h3>Serveur</h3>
+            <dl class="kv">
+              <dt>Réseau VPN</dt><dd id="st-cidr" class="mono">–</dd>
+              <dt>IP du serveur</dt><dd id="st-server-ip" class="mono">–</dd>
+              <dt>Interface de sortie</dt><dd id="st-wan" class="mono">–</dd>
+              <dt>IP LAN</dt><dd id="st-lan" class="mono">–</dd>
+              <dt>Pare-feu</dt><dd id="st-fw">–</dd>
+              <dt>Forwarding IPv4</dt><dd id="st-fwd">–</dd>
+              <dt>Clé publique</dt>
+              <dd><code id="st-pubkey" class="mono truncate">–</code>
+                <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="st-pubkey">Copier</button></dd>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- Clients -->
+      <section id="view-clients" class="view hidden">
+        <header class="page-head">
+          <div><h2>Clients</h2><p class="muted">Chaque client reçoit une IP fixe dans le réseau VPN</p></div>
+          <div class="head-actions">
+            <input id="client-search" class="search" type="search" placeholder="Rechercher…">
+            <button class="btn btn-primary" data-action="new-client">+ Nouveau client</button>
+          </div>
+        </header>
+        <div class="card table-card">
+          <table class="table">
+            <thead><tr>
+              <th>Client</th><th>IP VPN</th><th>Tunnel</th><th>Dernière activité</th><th>Trafic</th><th class="right">Actions</th>
+            </tr></thead>
+            <tbody id="clients-body"></tbody>
+          </table>
+          <div id="clients-empty" class="empty hidden">
+            <p>Aucun client pour l'instant.</p>
+            <button class="btn btn-primary" data-action="new-client">Créer le premier client</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section id="view-settings" class="view hidden">
+        <header class="page-head">
+          <div><h2>Paramètres</h2><p class="muted">Appliqués immédiatement au serveur</p></div>
+        </header>
+        <form id="settings-form" class="card form-grid">
+          <label>Point d'accès public (IP ou FQDN)<input name="endpoint" required></label>
+          <label>Port UDP<input name="listen_port" type="number" min="1" max="65535" required></label>
+          <label>Réseau VPN<input name="vpn_cidr" class="mono" required></label>
+          <label>DNS par défaut des clients<input name="default_dns" placeholder="1.1.1.1"></label>
+          <label class="span-2">Réseaux proposés en split tunnel (un par ligne)
+            <textarea name="split_presets" rows="4" class="mono"></textarea></label>
+          <div class="span-2 toggle-row">
+            <label class="switch"><input type="checkbox" name="nat"><span></span></label>
+            <div>
+              <strong>Masquer les clients derrière l'IP du serveur (NAT)</strong>
+              <p class="muted">Désactivé (recommandé) : chaque client garde son IP VPN, vos règles de pare-feu
+                peuvent cibler chaque client. Nécessite une route statique sur votre routeur.</p>
+            </div>
+          </div>
+          <details class="span-2">
+            <summary>Options avancées</summary>
+            <div class="form-grid inner">
+              <label>Pare-feu
+                <select name="firewall">
+                  <option value="auto">Automatique</option>
+                  <option value="iptables">iptables</option>
+                  <option value="nftables">nftables</option>
+                  <option value="none">Ne pas gérer</option>
+                </select></label>
+              <label>Interface de sortie (vide = auto)<input name="wan_interface" class="mono"></label>
+              <label>MTU<input name="mtu" type="number" min="1280" max="9000"></label>
+              <label>Keepalive (s)<input name="keepalive" type="number" min="0" max="3600"></label>
+            </div>
+          </details>
+          <p id="settings-error" class="form-error span-2" role="alert"></p>
+          <div class="span-2 right"><button class="btn btn-primary" type="submit">Enregistrer</button></div>
+        </form>
+      </section>
+
+      <!-- Account -->
+      <section id="view-account" class="view hidden">
+        <header class="page-head">
+          <div><h2>Compte</h2><p class="muted">Changer le mot de passe administrateur</p></div>
+        </header>
+        <form id="password-form" class="card form-grid narrow">
+          <label class="span-2">Mot de passe actuel<input name="current" type="password" autocomplete="current-password" required></label>
+          <label class="span-2">Nouveau mot de passe (12 caractères min.)<input name="new" type="password" autocomplete="new-password" minlength="12" required></label>
+          <label class="span-2">Confirmer<input name="confirm" type="password" autocomplete="new-password" minlength="12" required></label>
+          <label class="span-2">Code d'authentification<input name="code" class="otp" inputmode="numeric" maxlength="6" required></label>
+          <p id="password-error" class="form-error span-2" role="alert"></p>
+          <div class="span-2 right"><button class="btn btn-primary" type="submit">Mettre à jour</button></div>
+          <p class="muted span-2">Téléphone perdu ? Sur le serveur : <code>sudo cursus reset-admin</code></p>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Client editor -->
+  <dialog id="client-dialog" class="modal">
+    <form id="client-form" method="dialog">
+      <header class="modal-head">
+        <h3 id="client-dialog-title">Nouveau client</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+      </header>
+      <label>Nom<input name="name" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" placeholder="marc-laptop" required></label>
+      <fieldset class="segmented">
+        <legend>Tunnel</legend>
+        <label><input type="radio" name="mode" value="full" checked><span>Complet<small>Tout le trafic passe par le VPN</small></span></label>
+        <label><input type="radio" name="mode" value="split"><span>Partiel<small>Seulement les réseaux choisis</small></span></label>
+      </fieldset>
+      <div id="split-box" class="hidden">
+        <p class="label">Réseaux</p>
+        <div id="preset-chips" class="chips"></div>
+        <label>Autres réseaux (séparés par des virgules)<input name="custom_networks" class="mono" placeholder="10.20.0.0/16"></label>
+      </div>
+      <label>DNS (vide = aucun)<input name="dns" class="mono"></label>
+      <label class="check"><input type="checkbox" name="preshared_key" checked> Clé pré-partagée (recommandé)</label>
+      <label class="check edit-only"><input type="checkbox" name="enabled" checked> Client actif</label>
+      <p id="client-error" class="form-error" role="alert"></p>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
+        <button type="submit" class="btn btn-primary" id="client-submit">Créer</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Client config / QR -->
+  <dialog id="config-dialog" class="modal">
+    <header class="modal-head">
+      <h3 id="config-title">Configuration</h3>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+    </header>
+    <div class="config-body">
+      <div class="qr"><img id="config-qr" alt="QR code de configuration" width="280" height="280"></div>
+      <div class="config-side">
+        <p class="muted">Scannez avec l'application WireGuard (mobile) ou téléchargez le fichier.
+          Il contient la clé privée du client : ne le partagez pas.</p>
+        <a id="config-download" class="btn btn-primary btn-block" download>Télécharger le .conf</a>
+        <pre id="config-text" class="mono conf"></pre>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Confirm -->
+  <dialog id="confirm-dialog" class="modal modal-sm">
+    <h3 id="confirm-title">Confirmer</h3>
+    <p id="confirm-text" class="muted"></p>
+    <footer class="modal-foot">
+      <button type="button" class="btn btn-ghost" data-action="close-dialog">Annuler</button>
+      <button type="button" class="btn btn-danger" id="confirm-ok">Confirmer</button>
+    </footer>
+  </dialog>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+</body>
+</html>

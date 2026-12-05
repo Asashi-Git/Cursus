@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: Lint and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check 2>&1 | tee -a ci.log
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings 2>&1 | tee -a ci.log
+      - name: Unit tests
+        run: cargo test --locked 2>&1 | tee -a ci.log
+      - name: Shell scripts
+        run: |
+          sudo apt-get install -y -qq shellcheck >/dev/null
+          shellcheck -s sh install.sh tests/distro.sh 2>&1 | tee -a ci.log
+          shellcheck tests/e2e.sh 2>&1 | tee -a ci.log
+      - name: Report failure
+        if: failure()
+        run: .github/report-failure.sh ci.log
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.TARGET }}
+      - name: Install musl toolchain
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools >/dev/null
+      - name: Build static binary
+        run: cargo build --release --locked --target "$TARGET" 2>&1 | tee -a ci.log
+      - name: Check binary is static and runs
+        run: |
+          BIN="target/$TARGET/release/cursus"
+          file "$BIN" | tee -a ci.log
+          file "$BIN" | grep -Eq 'static-pie linked|statically linked'
+          "$BIN" --version | tee -a ci.log
+          mkdir -p dist
+          cp "$BIN" "dist/cursus-${{ matrix.arch }}-linux"
+          (cd dist && sha256sum "cursus-${{ matrix.arch }}-linux" > "cursus-${{ matrix.arch }}-linux.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cursus-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+      - name: Report failure
+        if: failure()
+        run: .github/report-failure.sh ci.log
+
+  e2e:
+    name: End-to-end (real WireGuard tunnel)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cursus-x86_64
+          path: dist
+      - name: Install test tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq wireguard-tools oathtool conntrack >/dev/null
+      - name: Run end-to-end test
+        run: |
+          chmod +x dist/cursus-x86_64-linux
+          sudo bash tests/e2e.sh dist/cursus-x86_64-linux 2>&1 | tee -a ci.log
+      - name: Report failure
+        if: failure()
+        run: .github/report-failure.sh ci.log
+
+  distros:
+    name: Install on ${{ matrix.image }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - ubuntu:24.04
+          - fedora:latest
+          - rockylinux:9
+          - archlinux:latest
+          - alpine:latest
+          - opensuse/tumbleweed:latest
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cursus-x86_64
+          path: dist
+      - name: Install and smoke test
+        shell: sh
+        run: |
+          if sh tests/distro.sh dist/cursus-x86_64-linux > ci.log 2>&1; then rc=0; else rc=$?; fi
+          cat ci.log
+          exit $rc
+      - name: Report failure
+        if: failure()
+        shell: sh
+        run: sh .github/report-failure.sh ci.log
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [e2e, distros]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+            install.sh
+          generate_release_notes: true

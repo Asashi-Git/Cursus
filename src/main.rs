@@ -1,0 +1,398 @@
+//! Cursus: WireGuard server manager with a 2FA-protected web interface.
+
+mod auth;
+mod state;
+mod system;
+mod web;
+mod wg;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use state::{Admin, Settings, State, TunnelMode};
+use std::io::{BufRead, IsTerminal, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "cursus",
+    version,
+    about = "WireGuard VPN manager with a 2FA web interface"
+)]
+struct Cli {
+    /// State file (settings, admin account, clients)
+    #[arg(long, global = true, env = "CURSUS_STATE", default_value = state::DEFAULT_STATE_PATH)]
+    state: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create the server keys, settings and the admin account (password + TOTP)
+    Init(InitArgs),
+    /// Configure the network and start the web interface
+    Serve(ServeArgs),
+    /// Configure WireGuard interface, forwarding and firewall, then exit
+    Apply {
+        /// Print the commands instead of running them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the WireGuard interface and Cursus firewall rules
+    Down,
+    /// Check that this host can run Cursus
+    Doctor,
+    /// Manage clients from the command line
+    #[command(subcommand)]
+    Peer(PeerCmd),
+    /// Reset the admin password and TOTP secret (lost phone / password)
+    ResetAdmin {
+        #[arg(long)]
+        password_stdin: bool,
+    },
+}
+
+#[derive(Args)]
+struct InitArgs {
+    /// Public host (IP or FQDN) clients connect to
+    #[arg(long)]
+    endpoint: Option<String>,
+    #[arg(long, default_value = "admin")]
+    username: String,
+    /// Read the admin password from stdin (automation)
+    #[arg(long)]
+    password_stdin: bool,
+    #[arg(long, default_value_t = 51820)]
+    port: u16,
+    #[arg(long, default_value = "10.0.0.0/24")]
+    vpn_cidr: String,
+    /// Masquerade clients behind the server IP (default: keep client IPs)
+    #[arg(long)]
+    nat: bool,
+    /// Overwrite an existing state file (keeps nothing)
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    #[arg(long, env = "CURSUS_LISTEN", default_value = "0.0.0.0:8443")]
+    listen: SocketAddr,
+    #[arg(long, env = "CURSUS_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    #[arg(long, env = "CURSUS_TLS_KEY")]
+    tls_key: Option<PathBuf>,
+    /// Serve plain HTTP (only behind a TLS reverse proxy)
+    #[arg(long)]
+    insecure_http: bool,
+    /// Do not touch the network (UI demo / development)
+    #[arg(long)]
+    no_apply: bool,
+}
+
+#[derive(Subcommand)]
+enum PeerCmd {
+    /// List clients
+    List,
+    /// Add a client and print its configuration
+    Add {
+        name: String,
+        /// Split tunnel networks (comma-separated); omit for full tunnel
+        #[arg(long)]
+        split: Option<String>,
+        #[arg(long)]
+        dns: Option<String>,
+        #[arg(long)]
+        no_psk: bool,
+    },
+    /// Print a client configuration
+    Show { name: String },
+    /// Revoke a client
+    Remove { name: String },
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "cursus=info".into()),
+        )
+        .with_target(false)
+        .init();
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Init(a) => init(&cli.state, a),
+        Cmd::Serve(a) => serve(cli.state, a),
+        Cmd::Apply { dry_run } => {
+            let st = State::load(&cli.state)?;
+            let sys = system::Sys::new(dry_run);
+            let report = system::apply(&sys, &st)?;
+            if dry_run {
+                for l in sys.log.lock().unwrap().iter() {
+                    println!("{l}");
+                }
+            }
+            println!(
+                "applied: interface {} ({}), firewall {:?}, {} mode",
+                st.settings.interface,
+                st.settings.vpn_cidr,
+                report.backend,
+                if st.settings.nat { "NAT" } else { "routed" }
+            );
+            for w in report.warnings {
+                println!("warning: {w}");
+            }
+            Ok(())
+        }
+        Cmd::Down => {
+            let st = State::load(&cli.state)?;
+            system::teardown(&system::Sys::new(false), &st)?;
+            println!("interface {} removed", st.settings.interface);
+            Ok(())
+        }
+        Cmd::Doctor => doctor(&cli.state),
+        Cmd::Peer(p) => peer(&cli.state, p),
+        Cmd::ResetAdmin { password_stdin } => {
+            let mut st = State::load(&cli.state)?;
+            let username = st
+                .admin
+                .as_ref()
+                .map(|a| a.username.clone())
+                .unwrap_or_else(|| "admin".into());
+            st.admin = Some(create_admin(&username, password_stdin)?);
+            st.save(&cli.state)?;
+            println!("admin reset; restart the service to close existing sessions");
+            Ok(())
+        }
+    }
+}
+
+fn init(path: &Path, a: InitArgs) -> Result<()> {
+    if path.exists() && !a.force {
+        bail!(
+            "{} already exists (use --force to start over, or `cursus reset-admin`)",
+            path.display()
+        );
+    }
+    let mut settings = Settings {
+        listen_port: a.port,
+        nat: a.nat,
+        ..Settings::default()
+    };
+    settings.vpn_cidr = a.vpn_cidr.parse().context("invalid --vpn-cidr")?;
+    settings.vpn_cidr = settings.vpn_cidr.trunc();
+    let endpoint = match a.endpoint {
+        Some(e) => e,
+        None if std::io::stdin().is_terminal() => {
+            let guess = system::detect_net(&system::Sys::new(false), &settings).lan_ip;
+            prompt(&format!(
+                "Public endpoint (IP or FQDN clients will connect to) [{guess}]: "
+            ))?
+            .filter(|s| !s.is_empty())
+            .unwrap_or(guess)
+        }
+        None => bail!("--endpoint is required in non-interactive mode"),
+    };
+    if endpoint.is_empty() {
+        bail!("an endpoint is required");
+    }
+    settings.endpoint = endpoint;
+
+    let kp = wg::generate_keypair();
+    let mut st = State::new(kp.private, kp.public, settings);
+    st.admin = Some(create_admin(&a.username, a.password_stdin)?);
+    st.save(path)?;
+    println!("\nState saved to {}", path.display());
+    println!("Next: `cursus serve` (or `systemctl enable --now cursus`).");
+    if !st.settings.nat {
+        let lan = system::detect_net(&system::Sys::new(false), &st.settings).lan_ip;
+        println!(
+            "\nRouted mode: clients keep their VPN IP. On your router add the static route\n    {}\nso replies find their way back.",
+            system::route_hint(&st.settings, &lan)
+        );
+    }
+    Ok(())
+}
+
+fn create_admin(username: &str, password_stdin: bool) -> Result<Admin> {
+    let password = if password_stdin {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line.trim_end_matches(['\r', '\n']).to_string()
+    } else {
+        let p1 = rpassword::prompt_password(format!("Password for {username} (min 12 chars): "))?;
+        let p2 = rpassword::prompt_password("Repeat password: ")?;
+        if p1 != p2 {
+            bail!("passwords do not match");
+        }
+        p1
+    };
+    auth::check_password_strength(&password)?;
+    let secret = auth::generate_totp_secret();
+    let url = auth::otpauth_url(&secret, username);
+    println!("\nTwo-factor authentication is mandatory.");
+    println!("Scan this QR code with your authenticator app (Aegis, Google Authenticator, ...):\n");
+    if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+        let qr = code
+            .render::<qrcode::render::unicode::Dense1x2>()
+            .dark_color(qrcode::render::unicode::Dense1x2::Light)
+            .light_color(qrcode::render::unicode::Dense1x2::Dark)
+            .build();
+        println!("{qr}");
+    }
+    println!("Or enter this key manually: {secret}");
+    println!("TOTP_SECRET={secret}");
+    if !password_stdin && std::io::stdin().is_terminal() {
+        loop {
+            let code = prompt("Enter the 6-digit code to confirm: ")?.unwrap_or_default();
+            if auth::verify_totp(&secret, &code, state::now()).is_some() {
+                println!("Code OK.");
+                break;
+            }
+            println!("Wrong code, try again (check the phone clock).");
+        }
+    }
+    Ok(Admin {
+        username: username.to_string(),
+        password_hash: auth::hash_password(&password)?,
+        totp_secret: secret,
+    })
+}
+
+fn prompt(msg: &str) -> Result<Option<String>> {
+    print!("{msg}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_string()))
+}
+
+fn serve(path: PathBuf, a: ServeArgs) -> Result<()> {
+    let tls = if a.insecure_http {
+        None
+    } else {
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tls");
+        let cert = a.tls_cert.unwrap_or_else(|| dir.join("cert.pem"));
+        let key = a.tls_key.unwrap_or_else(|| dir.join("key.pem"));
+        let st = State::load(&path)?;
+        let net = system::detect_net(&system::Sys::new(false), &st.settings);
+        let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        for n in [st.settings.endpoint.clone(), net.lan_ip, hostname()] {
+            if !n.is_empty() && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        web::ensure_self_signed(&cert, &key, names)?;
+        Some((cert, key))
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(web::serve(
+        path,
+        web::ServeOptions {
+            listen: a.listen,
+            tls,
+            apply: !a.no_apply,
+            dry_run: false,
+        },
+    ))
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn doctor(path: &Path) -> Result<()> {
+    let settings = State::load(path).map(|s| s.settings).unwrap_or_default();
+    let checks = system::doctor(&system::Sys::new(false), &settings);
+    let mut failed = 0;
+    for c in &checks {
+        if !c.ok {
+            failed += 1;
+        }
+        println!(
+            "[{}] {:<20} {}",
+            if c.ok { " OK " } else { "WARN" },
+            c.name,
+            c.detail
+        );
+    }
+    println!(
+        "\n{}",
+        if failed == 0 {
+            "All checks passed."
+        } else {
+            "Some checks need attention."
+        }
+    );
+    Ok(())
+}
+
+fn peer(path: &Path, cmd: PeerCmd) -> Result<()> {
+    let mut st = State::load(path)?;
+    match cmd {
+        PeerCmd::List => {
+            println!("{:<20} {:<15} {:<6} {:<8}", "NAME", "IP", "MODE", "ENABLED");
+            for p in &st.peers {
+                let mode = match p.mode {
+                    TunnelMode::Full => "full",
+                    TunnelMode::Split => "split",
+                };
+                println!("{:<20} {:<15} {:<6} {:<8}", p.name, p.ip, mode, p.enabled);
+            }
+        }
+        PeerCmd::Add {
+            name,
+            split,
+            dns,
+            no_psk,
+        } => {
+            let input = web::PeerInput {
+                name: Some(name),
+                mode: Some(if split.is_some() {
+                    TunnelMode::Split
+                } else {
+                    TunnelMode::Full
+                }),
+                split_networks: split.map(|s| vec![s]),
+                dns,
+                preshared_key: Some(!no_psk),
+                enabled: Some(true),
+            };
+            let p = web::new_peer(&st, &input)?;
+            st.peers.push(p.clone());
+            st.save(path)?;
+            print!("{}", wg::render_client_conf(&st, &p));
+            eprintln!("client added; run `cursus apply` (or use the web UI) to activate it");
+        }
+        PeerCmd::Show { name } => {
+            let p = st.peer(&name).context("client not found")?;
+            print!("{}", wg::render_client_conf(&st, p));
+        }
+        PeerCmd::Remove { name } => {
+            if st.peer(&name).is_none() {
+                bail!("client not found");
+            }
+            st.peers.retain(|p| p.name != name);
+            st.save(path)?;
+            println!("client {name} removed; run `cursus apply` to enforce it");
+        }
+    }
+    Ok(())
+}

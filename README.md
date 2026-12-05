@@ -1,2 +1,80 @@
 # Cursus
 Like Rome's cursus publicus, a network of relay stations open only to those holding an imperial pass, Cursus links your servers through tunnels reserved for authorized peers.
+
+[![CI](https://github.com/Asashi-Git/Cursus/actions/workflows/ci.yml/badge.svg)](https://github.com/Asashi-Git/Cursus/actions/workflows/ci.yml)
+
+Cursus est un gestionnaire de serveur WireGuard écrit en Rust : un seul binaire statique,
+une interface web moderne (thème sombre) protégée par mot de passe **et** double authentification (TOTP).
+
+## Fonctionnalités
+
+- **Interface web** : tableau de bord, création/modification/révocation des clients, QR code et
+  téléchargement du `.conf`, activation/désactivation, régénération des clés, paramètres serveur.
+- **2FA obligatoire** : mot de passe Argon2id + code TOTP (Aegis, Google Authenticator, …),
+  protection contre le rejeu des codes, blocage après 5 échecs, sessions courtes, cookies
+  `HttpOnly`/`SameSite=Strict`, protection CSRF, CSP stricte, HTTPS par défaut.
+- **Tunnel complet ou partiel** au choix pour chaque client, avec des réseaux prédéfinis.
+- **IP des clients conservée (mode routé)** : le trafic des clients traverse le serveur avec leur
+  propre IP VPN (`10.0.0.x`), jamais masquée derrière l'IP du serveur. Vos règles de pare-feu
+  (pfSense, …) peuvent donc cibler chaque client. Le NAT reste disponible en option.
+- **Toutes les distributions Linux** : binaire statique (musl) x86_64 et aarch64, n'utilise que
+  `ip`, `wg` et `iptables` ou `nftables`. Testé à chaque commit sur Debian, Ubuntu, Fedora,
+  Rocky Linux, Arch, Alpine et openSUSE.
+
+## Installation
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Asashi-Git/Cursus/main/install.sh | sudo sh
+sudo cursus init          # point d'accès public, compte admin, QR code TOTP à scanner
+sudo systemctl enable --now cursus     # Alpine : rc-update add cursus && rc-service cursus start
+```
+
+Puis ouvrez `https://<serveur>:8443` (certificat auto-signé généré au premier démarrage ;
+fournissez le vôtre avec `--tls-cert`/`--tls-key`).
+
+Ouvrez le port UDP WireGuard (51820 par défaut) sur votre pare-feu et redirigez-le vers le serveur.
+
+## Conserver l'IP des clients : la route statique
+
+En mode routé (par défaut), les réponses aux clients doivent revenir vers le serveur Cursus.
+Ajoutez sur votre routeur une route statique, affichée dans le tableau de bord :
+
+```
+10.0.0.0/24  via  <IP LAN du serveur Cursus>
+```
+
+Sur pfSense : *System › Routing › Gateways* (ajoutez l'IP LAN du serveur comme passerelle), puis
+*System › Routing › Static Routes* (réseau `10.0.0.0/24` via cette passerelle). Le NAT sortant
+automatique de pfSense couvre ce réseau pour l'accès Internet en tunnel complet.
+
+Cursus active le forwarding IPv4 et ajoute ses propres règles (chaînes `CURSUS-*` en iptables, ou
+table `inet cursus` en nftables) sans jamais masquer les clients, sauf si vous activez le NAT.
+
+## Ligne de commande
+
+| Commande | Rôle |
+|---|---|
+| `cursus init` | Crée les clés serveur, les paramètres et le compte admin (mot de passe + TOTP) |
+| `cursus serve` | Configure le réseau et lance l'interface web |
+| `cursus apply [--dry-run]` | Applique la configuration réseau (ou affiche les commandes) |
+| `cursus down` | Supprime l'interface et les règles Cursus |
+| `cursus doctor` | Vérifie que la machine peut faire tourner Cursus |
+| `cursus peer list/add/show/remove` | Gère les clients sans l'interface web |
+| `cursus reset-admin` | Nouveau mot de passe et nouveau secret TOTP (téléphone perdu) |
+
+L'état (paramètres, clients, clés) est stocké dans `/var/lib/cursus/state.json` (mode 600).
+
+## Développement
+
+```sh
+cargo test                                    # tests unitaires
+cargo run -- --state ./dev/state.json init --endpoint vpn.example.org
+cargo run -- --state ./dev/state.json serve --no-apply --insecure-http --listen 127.0.0.1:8080
+```
+
+`--no-apply` lance l'interface sans toucher au réseau (démo, développement de l'interface).
+
+La CI GitHub Actions vérifie à chaque push : formatage, clippy, tests unitaires, build statique
+x86_64/aarch64, un test de bout en bout avec un vrai tunnel WireGuard (namespaces réseau : on
+vérifie que la machine du LAN voit l'IP VPN du client, puis l'IP du serveur en mode NAT, et que la
+révocation coupe l'accès), et l'installation sur 7 distributions. Un tag `v*` publie une release.

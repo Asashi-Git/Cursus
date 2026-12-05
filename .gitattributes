@@ -1,2 +1,3 @@
 # Scripts shell : toujours en LF, sinon bash échoue sous Linux
 *.sh text eol=lf
+*.yml text eol=lf

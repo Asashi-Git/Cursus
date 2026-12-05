@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# End-to-end test, run as root on a Linux host with WireGuard support (CI).
+#
+# Topology built with network namespaces:
+#
+#   [client ns] wgc 10.0.0.x ── veth 172.30.0.0/24 ("internet") ──┐
+#                                                                  │
+#                                            [host] cursus + wg0 10.0.0.1
+#                                                                  │
+#   [lan ns] 192.168.100.2 ── veth 192.168.100.0/24 ("LAN") ───────┘
+#            route 10.0.0.0/24 via 192.168.100.1  (the "pfSense static route")
+#
+# Checks: 2FA login, client creation over the API, real tunnel traffic, the
+# LAN host sees the client's VPN IP (routed mode) then the server IP (NAT
+# mode), and revocation cuts the client off.
+set -euo pipefail
+
+BIN="$(realpath "$1")"
+WORK="$(mktemp -d)"
+STATE="$WORK/state.json"
+API="https://127.0.0.1:8443"
+PASS="e2e-password-1234"
+SRV_PID=""; HTTP_PID=""
+
+step() { printf '\n\033[1;35m==> %s\033[0m\n' "$*"; }
+fail() { printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
+
+cleanup() {
+  set +e
+  [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null
+  [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
+  "$BIN" --state "$STATE" down >/dev/null 2>&1
+  ip netns del client 2>/dev/null; ip netns del lan 2>/dev/null
+  ip link del veth-lan 2>/dev/null; ip link del veth-inet 2>/dev/null
+  if [ "${KEEP_LOGS:-0}" = 1 ] || [ "${E2E_FAILED:-0}" = 1 ]; then
+    echo "--- server log"; cat "$WORK/serve.log" 2>/dev/null
+  fi
+}
+trap 'E2E_FAILED=1' ERR
+trap cleanup EXIT
+
+step "Network namespaces"
+ip netns add lan
+ip netns add client
+ip link add veth-lan type veth peer name eth0 netns lan
+ip addr add 192.168.100.1/24 dev veth-lan && ip link set veth-lan up
+ip -n lan addr add 192.168.100.2/24 dev eth0
+ip -n lan link set eth0 up && ip -n lan link set lo up
+ip -n lan route add 10.0.0.0/24 via 192.168.100.1
+ip link add veth-inet type veth peer name eth0 netns client
+ip addr add 172.30.0.1/24 dev veth-inet && ip link set veth-inet up
+ip -n client addr add 172.30.0.2/24 dev eth0
+ip -n client link set eth0 up && ip -n client link set lo up
+
+step "cursus init"
+echo "$PASS" | "$BIN" --state "$STATE" init --endpoint 172.30.0.1 --password-stdin >"$WORK/init.log"
+SECRET="$(grep '^TOTP_SECRET=' "$WORK/init.log" | cut -d= -f2)"
+[ -n "$SECRET" ] || fail "no TOTP secret printed"
+stat -c '%a' "$STATE" | grep -qx 600 || fail "state file is not mode 600"
+
+step "cursus serve"
+"$BIN" --state "$STATE" serve --listen 127.0.0.1:8443 >"$WORK/serve.log" 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 50); do curl -skf "$API/api/health" >/dev/null && break; sleep 0.2; done
+curl -skf "$API/api/health" | grep -q '"ok":true' || fail "server did not start"
+ip link show wg0 >/dev/null || fail "wg0 not created"
+[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "ip_forward not enabled"
+iptables -S FORWARD | grep -q -- '-j CURSUS-FORWARD' || fail "FORWARD jump missing"
+
+C=(curl -sk -b "$WORK/jar" -c "$WORK/jar" -H 'X-Cursus: 1' -H 'Content-Type: application/json')
+
+step "Login: wrong code refused, 2FA login accepted"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d "{\"username\":\"admin\",\"password\":\"$PASS\",\"code\":\"000000\"}" "$API/api/login")
+[ "$code" = 401 ] || fail "wrong TOTP accepted ($code)"
+code=$(curl -sk -o /dev/null -w '%{http_code}' "$API/api/peers")
+[ "$code" = 401 ] || fail "API reachable without session ($code)"
+"${C[@]}" -f -d "{\"username\":\"admin\",\"password\":\"$PASS\",\"code\":\"$(oathtool --totp -b "$SECRET")\"}" "$API/api/login" >/dev/null \
+  || fail "valid login refused"
+
+step "Create split-tunnel client over the API"
+"${C[@]}" -f -d '{"name":"alice","mode":"split","split_networks":["192.168.100.0/24"],"dns":""}' "$API/api/peers" >"$WORK/alice.json"
+grep -q '"ip":"10.0.0.2"' "$WORK/alice.json" || fail "unexpected client IP: $(cat "$WORK/alice.json")"
+"${C[@]}" -f "$API/api/peers/alice/config" >"$WORK/alice.conf"
+grep -q 'AllowedIPs = 10.0.0.0/24, 192.168.100.0/24' "$WORK/alice.conf" || fail "bad AllowedIPs"
+PUB="$("${C[@]}" -f "$API/api/peers/alice" | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p')"
+wg show wg0 peers | grep -qF "$PUB" || fail "peer not loaded in wg0"
+
+step "Bring the client tunnel up"
+wg-quick strip "$WORK/alice.conf" >"$WORK/alice.wg"
+ip -n client link add wgc type wireguard
+ip netns exec client wg setconf wgc "$WORK/alice.wg"
+ip -n client addr add 10.0.0.2/32 dev wgc
+ip -n client link set wgc up
+ip -n client route add 10.0.0.0/24 dev wgc
+ip -n client route add 192.168.100.0/24 dev wgc
+
+step "LAN web server records source addresses"
+cat >"$WORK/srv.py" <<'EOF'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.client_address[0].encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("192.168.100.2", 8000), H).serve_forever()
+EOF
+ip netns exec lan python3 "$WORK/srv.py" &
+HTTP_PID=$!
+sleep 1
+
+seen_by_lan() { ip netns exec client curl -s --max-time 5 http://192.168.100.2:8000/ || true; }
+
+step "Routed mode: LAN host must see the client VPN IP"
+src="$(seen_by_lan)"
+echo "LAN host saw: ${src:-nothing}"
+[ "$src" = "10.0.0.2" ] || fail "expected 10.0.0.2, got '${src}'"
+wg show wg0 latest-handshakes | grep -F "$PUB" | awk '{exit !($2 > 0)}' || fail "no handshake"
+ip netns exec client ping -c1 -W3 10.0.0.1 >/dev/null || fail "server VPN IP unreachable"
+
+step "NAT mode: LAN host must see the server IP"
+"${C[@]}" -f -X PUT -d '{"nat":true,"wan_interface":"veth-lan"}' "$API/api/settings" >/dev/null
+iptables -t nat -S CURSUS-POSTROUTING | grep -q MASQUERADE || fail "MASQUERADE rule missing"
+conntrack -F >/dev/null 2>&1 || true
+src="$(seen_by_lan)"
+echo "LAN host saw: ${src:-nothing}"
+[ "$src" = "192.168.100.1" ] || fail "expected 192.168.100.1, got '${src}'"
+
+step "Back to routed mode"
+"${C[@]}" -f -X PUT -d '{"nat":false,"wan_interface":""}' "$API/api/settings" >/dev/null
+if iptables -t nat -S CURSUS-POSTROUTING | grep -q MASQUERADE; then fail "MASQUERADE still present"; fi
+conntrack -F >/dev/null 2>&1 || true
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "client IP not restored after disabling NAT"
+
+step "nftables backend renders and loads"
+if command -v nft >/dev/null; then
+  "${C[@]}" -f -X PUT -d '{"firewall":"nftables"}' "$API/api/settings" >/dev/null
+  nft list table inet cursus | grep -q 'iifname "wg0" accept' || fail "nft table not loaded"
+  "${C[@]}" -f -X PUT -d '{"firewall":"auto"}' "$API/api/settings" >/dev/null
+  nft delete table inet cursus 2>/dev/null || true
+fi
+
+step "Disable then revoke: client loses access"
+"${C[@]}" -f -X PATCH -d '{"enabled":false}' "$API/api/peers/alice" >/dev/null
+if wg show wg0 peers | grep -qF "$PUB"; then fail "disabled peer still in wg0"; fi
+"${C[@]}" -f -X PATCH -d '{"enabled":true}' "$API/api/peers/alice" >/dev/null
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "re-enabled client cannot connect"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X DELETE "$API/api/peers/alice")
+[ "$code" = 204 ] || fail "delete returned $code"
+if wg show wg0 peers | grep -qF "$PUB"; then fail "revoked peer still in wg0"; fi
+src="$(seen_by_lan)"
+[ -z "$src" ] || fail "revoked client still reaches the LAN ($src)"
+
+step "State survives a restart"
+kill "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || true
+"$BIN" --state "$STATE" serve --listen 127.0.0.1:8443 >>"$WORK/serve.log" 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 50); do curl -skf "$API/api/health" >/dev/null && break; sleep 0.2; done
+curl -skf "$API/api/health" >/dev/null || fail "server did not restart"
+
+printf '\n\033[1;32mAll end-to-end checks passed.\033[0m\n'
