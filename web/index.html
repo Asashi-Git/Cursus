@@ -554,7 +554,41 @@
         <div class="form-grid inner">
           <label class="span-2">Description<input name="description" maxlength="200" placeholder="Asashi's phone"></label>
           <label>Fixed VPN IP (empty = automatic)<input name="ip" class="mono" placeholder="10.0.0.50"></label>
-          <label>Expires on (empty = never)<input name="expires_at" type="date"></label>
+          <div class="field-block">
+            <span id="expires-label">Expiry</span>
+            <div class="dtp" id="expires-picker">
+              <input type="hidden" name="expires_at">
+              <button type="button" class="dtp-field" aria-haspopup="dialog" aria-expanded="false" aria-labelledby="expires-label expires-value">
+                <span class="dtp-text" id="expires-value"></span>
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>
+              </button>
+              <div class="dtp-pop hidden" role="dialog" aria-label="Expiry date and time">
+                <div class="dtp-head">
+                  <button type="button" class="btn btn-ghost btn-sm dtp-prev" aria-label="Previous month">‹</button>
+                  <strong class="dtp-month" aria-live="polite"></strong>
+                  <button type="button" class="btn btn-ghost btn-sm dtp-next" aria-label="Next month">›</button>
+                </div>
+                <div class="dtp-days" aria-hidden="true"></div>
+                <div class="dtp-grid" role="grid"></div>
+                <div class="dtp-time">
+                  <span>Time</span>
+                  <select class="dtp-hour" aria-label="Hour"></select>
+                  <span aria-hidden="true">:</span>
+                  <select class="dtp-minute" aria-label="Minute"></select>
+                </div>
+                <div class="dtp-quick">
+                  <button type="button" class="btn btn-sm" data-add="3600">+1 h</button>
+                  <button type="button" class="btn btn-sm" data-add="86400">+1 d</button>
+                  <button type="button" class="btn btn-sm" data-add="604800">+7 d</button>
+                  <button type="button" class="btn btn-sm" data-add="2592000">+30 d</button>
+                </div>
+                <div class="dtp-foot">
+                  <button type="button" class="btn btn-ghost btn-sm dtp-clear">Never</button>
+                  <button type="button" class="btn btn-primary btn-sm dtp-ok">OK</button>
+                </div>
+              </div>
+            </div>
+          </div>
           <label class="span-2 admin-only">Networks behind this client (site to site)
             <input name="routed_networks" class="mono" placeholder="192.168.50.0/24">
             <span class="hint">This client is a router: the server sends it the traffic for these networks.</span></label>

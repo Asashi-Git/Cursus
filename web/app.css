@@ -552,3 +552,44 @@ body.operator .admin-only { display: none !important; }
 .day-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 11.5px; margin-top: 4px; }
 .act-note { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
 @media (max-width: 720px) { .act-tiles { grid-template-columns: 1fr 1fr; } .act-grid { grid-template-columns: 1fr; } }
+
+/* Date and time picker (client expiry), in the style of the forms */
+.field-block { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 13px; font-weight: 500; }
+.dtp { position: relative; }
+.dtp-field {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--bg-2); border: 1px solid var(--border-2); color: var(--text); border-radius: 6px;
+  padding: 8px 11px; font: inherit; font-size: 13.5px; font-weight: 400; cursor: pointer; text-align: left;
+  transition: border-color .12s;
+}
+.dtp-field:hover { border-color: var(--border-3); }
+.dtp-field:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.dtp-field[aria-expanded="true"] { border-color: var(--focus); }
+.dtp-field .ico { width: 16px; height: 16px; color: var(--muted); flex: none; }
+.dtp-field.dtp-none .dtp-text { color: var(--placeholder); }
+.dtp-pop {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; width: 300px;
+  background: var(--surface); border: 1px solid var(--border-2); border-radius: 10px; box-shadow: var(--shadow);
+  padding: 12px; color: var(--text); font-weight: 400;
+}
+.dtp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.dtp-head strong { font-size: 14px; font-weight: 600; text-transform: capitalize; }
+.dtp-head .btn { font-size: 16px; padding: 2px 10px; }
+.dtp-days, .dtp-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+.dtp-days span { text-align: center; color: var(--muted); font-size: 11.5px; padding: 4px 0; text-transform: capitalize; }
+.dtp-grid button {
+  appearance: none; border: 1px solid transparent; background: transparent; color: var(--text);
+  height: 34px; border-radius: 6px; font: inherit; font-size: 13px; cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.dtp-grid button:hover { background: var(--hover); }
+.dtp-grid button:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; }
+.dtp-grid button.other { color: var(--muted); opacity: .55; }
+.dtp-grid button.today { border-color: var(--border-3); }
+.dtp-grid button[aria-selected="true"] { background: var(--text); color: var(--on-accent); font-weight: 600; }
+.dtp-grid button:disabled { opacity: .25; cursor: default; background: transparent; }
+.dtp-time { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; }
+.dtp-time span:first-child { margin-right: auto; }
+.dtp-time select { width: auto; padding: 5px 8px; }
+.dtp-quick { display: flex; gap: 6px; margin-top: 10px; }
+.dtp-quick .btn { flex: 1; padding: 4px 0; font-size: 12.5px; }
+.dtp-foot { display: flex; justify-content: space-between; margin-top: 10px; }

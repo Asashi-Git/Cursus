@@ -573,13 +573,165 @@ function renderDashboard() {
 // --- Clients -------------------------------------------------------------------
 
 const dateFmt = (ts) => new Date(ts * 1000).toLocaleDateString(LOCALE);
-const toDateInput = (ts) => {
-  if (!ts) return "";
-  const d = new Date(ts * 1000);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-};
-// End of the chosen day, local time.
-const fromDateInput = (v) => (v ? String(Math.floor(new Date(`${v}T23:59:59`).getTime() / 1000)) : "");
+const dateTimeFmt = (ts) => new Date(ts * 1000).toLocaleString(LOCALE, {
+  day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit",
+});
+
+/**
+ * Date and time picker in the style of the forms (the browser's own calendar
+ * cannot be styled). The value lives in a hidden input as Unix seconds,
+ * empty meaning "never". Weeks start on Monday; keyboard: arrows move
+ * between days, Enter picks, Escape closes.
+ */
+function dateTimePicker(root) {
+  const input = $("input[type=hidden]", root);
+  const field = $(".dtp-field", root);
+  const pop = $(".dtp-pop", root);
+  const grid = $(".dtp-grid", root);
+  const hour = $(".dtp-hour", root);
+  const minute = $(".dtp-minute", root);
+  let sel = null; // Date or null
+  let view = new Date(); // any day of the month shown
+  let focusDay = null; // Date of the focused grid cell
+
+  hour.innerHTML = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${String(h).padStart(2, "0")}</option>`).join("");
+  const minutes = [...Array.from({ length: 12 }, (_, i) => i * 5), 59];
+  minute.innerHTML = minutes.map((m) => `<option value="${m}">${String(m).padStart(2, "0")}</option>`).join("");
+  // Monday first; names from the locale (2024-01-01 was a Monday).
+  $(".dtp-days", root).innerHTML = Array.from({ length: 7 }, (_, i) =>
+    `<span>${esc(new Date(2024, 0, 1 + i).toLocaleDateString(LOCALE, { weekday: "short" }).replace(".", ""))}</span>`).join("");
+
+  const sameDay = (a, b) => a && b && a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
+
+  function showText() {
+    field.classList.toggle("dtp-none", !sel);
+    $(".dtp-text", root).textContent = sel ? dateTimeFmt(sel.getTime() / 1000) : t("Never");
+    input.value = sel ? String(Math.floor(sel.getTime() / 1000)) : "";
+  }
+
+  function syncTime() {
+    const h = sel ? sel.getHours() : 23;
+    const m = sel ? sel.getMinutes() : 59;
+    if (![...minute.options].some((o) => Number(o.value) === m)) {
+      minute.insertAdjacentHTML("beforeend", `<option value="${m}">${String(m).padStart(2, "0")}</option>`);
+    }
+    hour.value = String(h);
+    minute.value = String(m);
+  }
+
+  function render() {
+    $(".dtp-month", root).textContent = view.toLocaleDateString(LOCALE, { month: "long", year: "numeric" });
+    const first = new Date(view.getFullYear(), view.getMonth(), 1);
+    const start = new Date(first);
+    start.setDate(1 - ((first.getDay() + 6) % 7)); // back to Monday
+    const today = startOfToday();
+    if (!focusDay || focusDay.getMonth() !== view.getMonth()) {
+      focusDay = sel && sel.getMonth() === view.getMonth() && sel.getFullYear() === view.getFullYear()
+        ? new Date(sel) : (today.getMonth() === view.getMonth() && today.getFullYear() === view.getFullYear() ? today : first);
+    }
+    let html = "";
+    for (let i = 0; i < 42; i++) {
+      const d = new Date(start);
+      d.setDate(start.getDate() + i);
+      const cls = [d.getMonth() !== view.getMonth() ? "other" : "", sameDay(d, today) ? "today" : ""].filter(Boolean).join(" ");
+      html += `<button type="button" role="gridcell" class="${cls}" data-day="${d.getFullYear()}-${d.getMonth()}-${d.getDate()}"
+        aria-selected="${sameDay(d, sel)}" tabindex="${sameDay(d, focusDay) ? 0 : -1}"
+        aria-label="${esc(d.toLocaleDateString(LOCALE, { weekday: "long", day: "numeric", month: "long", year: "numeric" }))}"
+        ${d < today ? "disabled" : ""}>${d.getDate()}</button>`;
+    }
+    grid.innerHTML = html;
+  }
+
+  const dayOf = (btn) => { const [y, m, d] = btn.dataset.day.split("-").map(Number); return new Date(y, m, d); };
+
+  function pick(day) {
+    const h = sel ? sel.getHours() : Number(hour.value);
+    const m = sel ? sel.getMinutes() : Number(minute.value);
+    sel = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m, 0);
+    focusDay = new Date(sel);
+    showText();
+    render();
+  }
+
+  function open() {
+    view = sel ? new Date(sel) : new Date();
+    focusDay = null;
+    syncTime();
+    render();
+    pop.classList.remove("hidden");
+    field.setAttribute("aria-expanded", "true");
+    $("button[tabindex='0']", grid)?.focus({ preventScroll: true });
+    // Inside a scrolling dialog: show the whole calendar.
+    pop.scrollIntoView({ block: "nearest" });
+  }
+
+  function close(refocus = true) {
+    if (pop.classList.contains("hidden")) return;
+    pop.classList.add("hidden");
+    field.setAttribute("aria-expanded", "false");
+    if (refocus) field.focus();
+  }
+
+  field.addEventListener("click", () => (pop.classList.contains("hidden") ? open() : close()));
+  $(".dtp-prev", root).addEventListener("click", () => { view = new Date(view.getFullYear(), view.getMonth() - 1, 1); focusDay = null; render(); });
+  $(".dtp-next", root).addEventListener("click", () => { view = new Date(view.getFullYear(), view.getMonth() + 1, 1); focusDay = null; render(); });
+  grid.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-day]");
+    if (b && !b.disabled) pick(dayOf(b));
+  });
+  grid.addEventListener("keydown", (e) => {
+    const steps = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 };
+    if (!(e.key in steps)) return;
+    e.preventDefault();
+    const b = e.target.closest("button[data-day]");
+    const d = dayOf(b);
+    d.setDate(d.getDate() + steps[e.key]);
+    if (d < startOfToday()) return;
+    focusDay = d;
+    if (d.getMonth() !== view.getMonth() || d.getFullYear() !== view.getFullYear()) view = new Date(d);
+    render();
+    $("button[tabindex='0']", grid)?.focus();
+  });
+  const setTime = () => {
+    if (!sel) {
+      const today = startOfToday();
+      sel = new Date(today);
+    }
+    sel.setHours(Number(hour.value), Number(minute.value), 0, 0);
+    showText();
+    render();
+  };
+  hour.addEventListener("change", setTime);
+  minute.addEventListener("change", setTime);
+  $$(".dtp-quick [data-add]", root).forEach((b) => b.addEventListener("click", () => {
+    const d = new Date(Date.now() + Number(b.dataset.add) * 1000);
+    d.setSeconds(0, 0);
+    d.setMinutes(Math.ceil(d.getMinutes() / 5) * 5); // next 5 minutes
+    sel = d;
+    view = new Date(d);
+    focusDay = new Date(d);
+    syncTime();
+    showText();
+    render();
+  }));
+  $(".dtp-clear", root).addEventListener("click", () => { sel = null; showText(); close(); });
+  $(".dtp-ok", root).addEventListener("click", () => close());
+  pop.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  // A click outside closes it.
+  document.addEventListener("mousedown", (e) => {
+    if (!root.contains(e.target)) close(false);
+  });
+
+  return {
+    /** Unix seconds, or null/0 for never. */
+    set(ts) { sel = ts ? new Date(ts * 1000) : null; close(false); showText(); },
+  };
+}
+
+const expiryPicker = dateTimePicker($("#expires-picker"));
 
 function renderClients() {
   const q = $("#client-search").value.trim().toLowerCase();
@@ -601,7 +753,7 @@ function renderClients() {
       const badges = [];
       if (!p.enabled) badges.push(`<span class="badge disabled">${esc(t("disabled"))}</span>`);
       if (p.expired) badges.push(`<span class="badge disabled">${esc(t("expired"))}</span>`);
-      else if (p.expires_at) badges.push(`<span class="badge">${esc(t("expires {date}", { date: dateFmt(p.expires_at) }))}</span>`);
+      else if (p.expires_at) badges.push(`<span class="badge">${esc(t("expires {date}", { date: dateTimeFmt(p.expires_at) }))}</span>`);
       if (p.routed_networks.length) badges.push(`<span class="badge site" title="${esc(p.routed_networks.join(", "))}">site</span>`);
       if (!p.has_private_key) badges.push(`<span class="badge key">${esc(t("device key"))}</span>`);
       const n = esc(p.name);
@@ -656,6 +808,7 @@ async function openClientDialog(peer) {
   const f = $("#client-form");
   f.reset();
   ui.editing = peer || null;
+  expiryPicker.set(null);
   $("#client-error").textContent = "";
   $("#client-dialog-title").textContent = peer ? t("Edit {name}", { name: peer.name }) : t("New client");
   $("#client-submit").textContent = t(peer ? "Save" : "Create");
@@ -684,7 +837,7 @@ async function openClientDialog(peer) {
     renderPresetChips(peer.split_networks);
     f.description.value = peer.description || "";
     f.ip.value = peer.ip;
-    f.expires_at.value = toDateInput(peer.expires_at);
+    expiryPicker.set(peer.expires_at);
     f.routed_networks.value = peer.routed_networks.join(", ");
     f.public_key.value = peer.has_private_key ? "" : peer.public_key;
     f.keepalive.value = peer.keepalive ?? "";
@@ -726,7 +879,7 @@ $("#client-form").addEventListener("submit", async (e) => {
     dns: f.dns.value.trim(),
     preshared_key: f.preshared_key.checked,
     description: f.description.value.trim(),
-    expires_at: fromDateInput(f.expires_at.value),
+    expires_at: f.expires_at.value,
     routed_networks: f.routed_networks.value.split(",").map((s) => s.trim()).filter(Boolean),
     keepalive: f.keepalive.value.trim(),
     mtu: f.mtu.value.trim(),
@@ -2136,7 +2289,7 @@ function openPeerDetails(p) {
     fact("Tunnel", esc(p.mode === "full" ? t("Full") : `${t("Split")} · ${p.split_networks.join(", ")}`)),
     fact("DNS", p.dns ? mono(p.dns) : ""),
     fact("Created", p.created_at ? esc(dateFmt(p.created_at)) : ""),
-    fact("Expires", p.expires_at ? esc(dateFmt(p.expires_at)) : ""),
+    fact("Expires", p.expires_at ? esc(dateTimeFmt(p.expires_at)) : ""),
     fact("Description", p.description ? esc(p.description) : ""),
   ].join("");
   $("#peer-activity-body").innerHTML = "";

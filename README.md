@@ -20,7 +20,8 @@ Clients
 - Split tunnel can be enforced by the server firewall, whatever the client configuration says.
 - Networks behind a client (site to site): the route and `AllowedIPs` are handled for you.
 - The key pair can be generated on the device: the private key then never reaches the server.
-- Per-client IP, keepalive, MTU, endpoint, description, expiry date, DNS servers and search domains.
+- Per-client IP, keepalive, MTU, endpoint, description, expiry date and time, DNS servers and search
+  domains. An expired client is cut within 30 seconds.
 - wg-quick options of the client: listen port, `Table`, `FwMark`, `PreUp`/`PostUp`/`PreDown`/`PostDown`.
 
 Server
