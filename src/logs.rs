@@ -109,6 +109,31 @@ impl Journal {
         removed
     }
 
+    /// Every event between `from` and `to` (oldest first) whose line
+    /// contains `needle`, parsed and handed to `visit`.
+    pub fn scan(
+        &self,
+        kind: Kind,
+        from: u64,
+        to: u64,
+        needle: &str,
+        mut visit: impl FnMut(&Value),
+    ) {
+        for day in day_number(from)..=day_number(to) {
+            let Ok(text) = fs::read_to_string(self.path(kind, &day_string(day))) else {
+                continue;
+            };
+            for line in text.lines().filter(|l| l.contains(needle)) {
+                if let Ok(e) = serde_json::from_str::<Value>(line) {
+                    let t = e["t"].as_u64().unwrap_or(0);
+                    if (from..=to).contains(&t) {
+                        visit(&e);
+                    }
+                }
+            }
+        }
+    }
+
     /// Events matching `f`, newest first, `limit` at most. `cursor` (from a
     /// previous page) continues where it stopped.
     pub fn query(&self, kind: Kind, f: &Filter, limit: usize, cursor: Option<&str>) -> Page {

@@ -511,3 +511,44 @@ body.operator .admin-only { display: none !important; }
 
 /* Client list: same width for every interface tag, so that the IPs line up */
 .iface-tag.fixed { min-width: calc(var(--iface-ch, 3) * 1ch + 14px); text-align: center; }
+
+/* Client details: facts, then activity from the VPN journal */
+#peer-dialog { width: min(880px, calc(100% - 32px)); }
+.link-btn { background: none; border: 0; padding: 0; margin: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.link-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
+.link-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
+.peer-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px 18px; margin: 14px 0 6px; }
+.peer-facts div { min-width: 0; }
+.peer-facts dt { color: var(--muted); font-size: 12px; margin-bottom: 3px; }
+.peer-facts dd { margin: 0; font-size: 13.5px; overflow-wrap: anywhere; }
+.peer-activity { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
+.peer-activity-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+.peer-activity-head h4 { margin: 0; font-size: 15px; }
+.act-tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 18px; }
+.act-tile { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--bg-2); }
+.act-tile span { display: block; color: var(--muted); font-size: 12px; }
+.act-tile strong { display: block; font-size: 17px; font-weight: 600; margin-top: 4px; }
+.act-block { margin-bottom: 20px; }
+.act-block h5 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text); }
+.act-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; }
+.act-empty { color: var(--muted); font-size: 13px; margin: 0; }
+/* Ranked bars: one hue, value written next to the bar */
+.rank { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.rank li { display: grid; grid-template-columns: 22px minmax(130px, 34%) 1fr auto; align-items: center; gap: 10px; font-size: 13px; }
+.rank .pos { color: var(--muted); font-size: 12px; text-align: right; }
+.rank .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rank .track { height: 8px; border-radius: 4px; background: var(--bg-2); }
+.rank .bar { display: block; height: 100%; min-width: 3px; border-radius: 4px; background: var(--series-1); }
+.rank .val { color: var(--text-2); font-variant-numeric: tabular-nums; min-width: 48px; text-align: right; }
+.rank li:hover .bar { filter: brightness(1.15); }
+.act-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.act-table td { padding: 6px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+.act-table td.num { text-align: right; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; padding-left: 10px; }
+.act-table tr:last-child td { border-bottom: 0; }
+/* Connections per day: thin columns, 2px gaps */
+.day-bars { display: flex; align-items: flex-end; gap: 2px; height: 84px; border-bottom: 1px solid var(--border); }
+.day-bars span { flex: 1; min-height: 2px; border-radius: 4px 4px 0 0; background: var(--series-1); }
+.day-bars span:hover { filter: brightness(1.15); }
+.day-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+.act-note { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+@media (max-width: 720px) { .act-tiles { grid-template-columns: 1fr 1fr; } .act-grid { grid-template-columns: 1fr; } }

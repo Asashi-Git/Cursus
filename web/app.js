@@ -609,7 +609,7 @@ function renderClients() {
       const sub = [p.description ? esc(p.description) : "", p.endpoint ? esc(p.endpoint) : esc(t("no connection"))]
         .filter(Boolean).join(" · ");
       return `<tr>
-        <td><div class="client-name"><span class="dot ${dot}"></span><div>${n}<span class="badges">${badges.join("")}</span>
+        <td><div class="client-name"><span class="dot ${dot}"></span><div><button type="button" class="link-btn" data-action="peer-details" data-name="${key}" title="${esc(t("Details and activity"))}">${n}</button><span class="badges">${badges.join("")}</span>
           <span class="sub">${sub}</span></div></div></td>
         <td class="mono">${(ui.status?.interfaces?.length || 1) > 1 ? `<span class="iface-tag fixed">${esc(p.interface)}</span> ` : ""}${esc(p.ip)}${p.ip6 ? `<span class="sub mono">${esc(p.ip6)}</span>` : ""}${p.routed_networks.length ? `<span class="sub mono">+ ${esc(p.routed_networks.join(", "))}</span>` : ""}</td>
         <td>${mode}</td>
@@ -1800,6 +1800,7 @@ document.addEventListener("click", (e) => {
     case "reset-user-totp": userAction(action, name); break;
     case "edit-client": openClientDialog(peerByKey(name)); break;
     case "show-config": showConfig(peerByKey(name)); break;
+    case "peer-details": openPeerDetails(peerByKey(name)); break;
     case "toggle-client":
     case "rotate-client":
     case "delete-client": peerAction(action, peerByKey(name)); break;
@@ -1828,6 +1829,7 @@ const ACTION_LABELS = {
   "interface.state": "Interface started or stopped", "interface.export": "Interface exported", "update.run": "Software update",
   "cluster.configure": "High availability changed", "cluster.sync": "Sync requested", "cluster.promote": "Promoted to primary",
   "cluster.demote": "Back to secondary", "logs.settings": "VPN journal settings", "logs.view_vpn": "VPN journal consulted",
+  "client.activity": "Client details consulted",
 };
 const VPN_KINDS = [
   ["connect", "Connection"], ["disconnect", "Disconnection"], ["roam", "Public IP changed"],
@@ -2111,6 +2113,122 @@ $("#vpnlog-form").addEventListener("submit", async (e) => {
     setBusy(f, false);
   }
 });
+
+// --- Client details and activity ---------------------------------------------------
+
+ui.peerDays = 7;
+
+function openPeerDetails(p) {
+  if (!p) return;
+  ui.peerOpen = p;
+  const twin = sameNameElsewhere(p);
+  $("#peer-title").textContent = twin ? `${p.name} (${p.interface})` : p.name;
+  const fact = (label, value) => value ? `<div><dt>${esc(t(label))}</dt><dd>${value}</dd></div>` : "";
+  const mono = (v) => `<span class="mono">${esc(v)}</span>`;
+  const state = !p.enabled ? t("disabled") : p.expired ? t("expired") : p.online ? t("online") : t("offline");
+  $("#peer-facts").innerHTML = [
+    fact("Interface", mono(p.interface)),
+    fact("VPN IP", mono(p.ip) + (p.ip6 ? `<br>${mono(p.ip6)}` : "")),
+    fact("Status", esc(state)),
+    fact("Public IP", p.endpoint ? mono(p.endpoint) : esc(t("no connection"))),
+    fact("Last activity", esc(ago(p.latest_handshake))),
+    fact("Traffic", esc(`↓ ${bytes(p.rx_bytes)} · ↑ ${bytes(p.tx_bytes)}`)),
+    fact("Tunnel", esc(p.mode === "full" ? t("Full") : `${t("Split")} · ${p.split_networks.join(", ")}`)),
+    fact("DNS", p.dns ? mono(p.dns) : ""),
+    fact("Created", p.created_at ? esc(dateFmt(p.created_at)) : ""),
+    fact("Expires", p.expires_at ? esc(dateFmt(p.expires_at)) : ""),
+    fact("Description", p.description ? esc(p.description) : ""),
+  ].join("");
+  $("#peer-activity-body").innerHTML = "";
+  $("#peer-dialog").showModal();
+  if (isAdmin()) loadPeerActivity();
+}
+
+$$("#peer-activity [data-days]").forEach((b) => b.addEventListener("click", () => {
+  ui.peerDays = Number(b.dataset.days);
+  loadPeerActivity();
+}));
+
+async function loadPeerActivity() {
+  const p = ui.peerOpen;
+  if (!p) return;
+  $$("#peer-activity [data-days]").forEach((b) => b.setAttribute("aria-checked", String(Number(b.dataset.days) === ui.peerDays)));
+  const body = $("#peer-activity-body");
+  const off = $("#peer-activity-off");
+  try {
+    const r = await api("GET", `${peerPath(p, "/activity")}&days=${ui.peerDays}`);
+    if (ui.peerOpen !== p) return; // another client was opened meanwhile
+    off.classList.add("hidden");
+    body.innerHTML = activityHtml(r);
+    // Sizes through the CSSOM: the CSP refuses style attributes.
+    $$("[data-w]", body).forEach((el) => { el.style.width = `${el.dataset.w}%`; });
+    $$("[data-h]", body).forEach((el) => { el.style.height = `${el.dataset.h}%`; });
+  } catch (err) {
+    if (err.status === 409 && /journal/i.test(err.message)) {
+      off.classList.remove("hidden");
+      body.innerHTML = "";
+    } else if (err.status !== 401) {
+      body.innerHTML = `<p class="form-error">${esc(tError(err.message))}</p>`;
+    }
+  }
+}
+
+/** Ranked bars: label, bar scaled to the first (largest) value, value. */
+function rankList(items, label, value, title = () => "") {
+  if (!items.length) return `<p class="act-empty">${esc(t("Nothing recorded over this period."))}</p>`;
+  const max = Math.max(...items.map(value), 1);
+  return `<ol class="rank">${items.map((it, i) => {
+    const v = value(it);
+    return `<li title="${esc(title(it))}"><span class="pos">${i + 1}</span><span class="label mono">${esc(label(it))}</span>
+      <span class="track"><span class="bar" data-w="${Math.max(1, Math.round((v / max) * 100))}"></span></span>
+      <span class="val">${esc(fmtCount(v))}</span></li>`;
+  }).join("")}</ol>`;
+}
+
+function activityHtml(r) {
+  const s = r.summary;
+  const ses = s.sessions;
+  const tile = (label, value) => `<div class="act-tile"><span>${esc(t(label))}</span><strong>${esc(value)}</strong></div>`;
+  const tiles = `<div class="act-tiles">
+    ${tile("Sessions", fmtCount(ses.count))}
+    ${tile("Time connected", ses.connected ? duration(ses.connected) : "–")}
+    ${tile("Volume", ses.rx || ses.tx ? `↓ ${bytes(ses.rx)} ↑ ${bytes(ses.tx)}` : "–")}
+    ${tile("Last connection", ses.last_connect ? ago(ses.last_connect) : "–")}
+  </div>`;
+  const sites = `<div class="act-block"><h5>${esc(t("Top 10 sites visited"))}</h5>
+    ${rankList(s.sites, (x) => x.site, (x) => x.hits,
+      (x) => `${x.hosts.join(", ")}${x.hosts.length ? " · " : ""}${t("last: {d}", { d: logTime(x.last) })}`)}</div>`;
+  const services = `<div class="act-block"><h5>${esc(t("Services used"))}</h5>
+    ${rankList(s.services, (x) => `${x.name || x.proto.toUpperCase()} ${x.port ? `· ${x.port}` : ""}`.trim(), (x) => x.hits,
+      (x) => `${x.proto}/${x.port}`)}</div>`;
+  const endpoints = `<div class="act-block"><h5>${esc(t("Public IPs used"))}</h5>${s.endpoints.length
+    ? `<table class="act-table">${s.endpoints.map((e) => `<tr><td class="mono">${esc(e.ip)}</td>
+        <td class="num">${esc(t(e.sessions > 1 ? "{n} sessions" : "{n} session", { n: e.sessions }))}</td>
+        <td class="num">${esc(ago(e.last))}</td></tr>`).join("")}</table>`
+    : `<p class="act-empty">${esc(t("Nothing recorded over this period."))}</p>`}</div>`;
+  const dests = `<div class="act-block"><h5>${esc(t("Top 10 destinations"))}</h5>${s.destinations.length
+    ? `<table class="act-table">${s.destinations.map((d) => `<tr><td class="mono">${esc(d.dst)}${d.port ? `:${d.port}` : ""} <span class="muted">${esc(d.proto)}</span></td>
+        <td class="mono muted">${esc(d.name || "")}</td><td class="num">${esc(fmtCount(d.hits))}</td></tr>`).join("")}</table>`
+    : `<p class="act-empty">${esc(t("Nothing recorded over this period."))}</p>`}</div>`;
+  let days = "";
+  if (r.days > 1) {
+    // One column per day of the period, empty days included.
+    const first = r.from - (r.from % 86400);
+    const counts = new Map(s.per_day.map(([d, n]) => [d, n]));
+    const cols = [];
+    for (let d = first; d <= r.to; d += 86400) cols.push([d, counts.get(d) || 0]);
+    const max = Math.max(...cols.map(([, n]) => n), 1);
+    const dayLabel = (d) => new Date(d * 1000).toLocaleDateString(LOCALE, { day: "numeric", month: "short" });
+    days = `<div class="act-block"><h5>${esc(t("Connections opened per day"))}</h5>
+      <div class="day-bars">${cols.map(([d, n]) => `<span data-h="${Math.round((n / max) * 100)}" title="${esc(`${dayLabel(d)} · ${fmtCount(n)}`)}"></span>`).join("")}</div>
+      <div class="day-axis"><span>${esc(dayLabel(cols[0][0]))}</span><span>${esc(dayLabel(cols[cols.length - 1][0]))}</span></div></div>`;
+  }
+  const since = r.since && r.since > r.from
+    ? t("Recorded since {d} (the journal was off before).", { d: logTime(r.since) }) + " "
+    : "";
+  return `${tiles}${sites}<div class="act-grid">${services}${endpoints}</div>${dests}${days}
+    <p class="act-note">${esc(since + t("Sites are counted from DNS queries and HTTPS connections, grouped by domain. Encrypted DNS and QUIC (HTTP/3) are missing. This consultation is recorded in the journal of web actions."))}</p>`;
+}
 
 // --- Boot ------------------------------------------------------------------------
 

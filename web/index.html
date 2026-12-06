@@ -584,6 +584,28 @@
     </form>
   </dialog>
 
+  <!-- Client details and activity -->
+  <dialog id="peer-dialog" class="modal">
+    <header class="modal-head">
+      <h3 id="peer-title">Client</h3>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
+    </header>
+    <dl id="peer-facts" class="peer-facts"></dl>
+    <section id="peer-activity" class="peer-activity admin-only">
+      <div class="peer-activity-head">
+        <h4>Activity</h4>
+        <div class="range-picker" role="radiogroup" aria-label="Period">
+          <button type="button" role="radio" data-days="1">24 h</button>
+          <button type="button" role="radio" data-days="7">7 d</button>
+          <button type="button" role="radio" data-days="30">30 d</button>
+        </div>
+      </div>
+      <div id="peer-activity-off" class="callout hidden">The VPN client journal is off: the sites and services
+        used by the clients are not recorded. <a href="#settings" data-action="close-dialog">Turn it on in Settings.</a></div>
+      <div id="peer-activity-body"></div>
+    </section>
+  </dialog>
+
   <!-- Client config / QR -->
   <dialog id="config-dialog" class="modal">
     <header class="modal-head">

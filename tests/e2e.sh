@@ -320,6 +320,12 @@ vpnlog dns | grep -q '"name":"e2e-test.example A"' || fail "DNS query not journa
 vpnlog tls | grep -q '"name":"sni-test.example"' || fail "HTTPS site name not journaled: $(vpnlog tls)"
 vpnlog flow | grep -q '"dst":"192.168.100.2"' && vpnlog flow | grep -q '"port":8000' || fail "connection not journaled: $(vpnlog flow)"
 vpnlog dns | grep -q '"iface":"wg0"' || fail "interface missing from VPN events"
+act="$("${C[@]}" -f "$API/api/peers/alice/activity?interface=wg0&days=1")" || fail "client activity refused"
+grep -q '"site":"e2e-test.example"' <<<"$act" && grep -q '"site":"sni-test.example"' <<<"$act" \
+  || fail "visited sites missing from the client activity: $act"
+"${C[@]}" -f "$API/api/logs/audit?what=client" | grep -q '"action":"client.activity"' \
+  || fail "consultation of a client's activity not journaled"
+grep -q '"port":8000' <<<"$act" || fail "destination missing from the client activity: $act"
 kill "$TLS_PID" 2>/dev/null || true
 "${C[@]}" -f "$API/api/logs/audit?what=logs" | grep -q '"action":"logs.view_vpn"' || fail "consultation of the VPN journal not journaled"
 ls "$LOGS"/vpn-*.jsonl >/dev/null || fail "no VPN journal file"
@@ -473,6 +479,7 @@ expect 403 POST /api/update
 expect 403 GET /api/logs/audit
 expect 403 GET /api/logs/vpn
 expect 403 GET /api/logs/settings
+expect 403 GET "/api/peers/bob-lab/activity?interface=wg1"
 "${O[@]}" -f "$API/api/settings?interface=wg1" >/dev/null || fail "operator cannot read the client defaults of wg1"
 "${O[@]}" -f -d '{"name":"carol-phone","mode":"full"}' "$API/api/peers" >"$WORK/carol-phone.json" \
   || fail "operator cannot create a client"

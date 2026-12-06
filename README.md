@@ -192,6 +192,12 @@ HTTPS or TLS), the site names of QUIC connections (HTTP/3) and the content or ad
 stay out of reach. In high availability the setting follows the primary; each server keeps the
 journal of the traffic it carried.
 
+While this journal is on, clicking a client in the **Clients** page (administrators) shows its
+activity over 24 hours, 7 or 30 days: the top 10 sites visited (DNS queries and HTTPS connections,
+grouped by domain), the services used (HTTPS, DNS, RDP, SSH...), the top 10 destinations, the
+public IPs it connected from, its sessions (count, time connected, volume) and the connections
+opened per day. Each consultation is recorded in the web actions.
+
 This journal holds personal data. Before turning it on, inform the users of the VPN, record the
 purpose (network security) and the retention time in your record of processing activities and, in a
 company, consult the staff representatives. The CNIL recommends 6 months to 1 year for such

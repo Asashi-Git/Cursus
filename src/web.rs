@@ -129,6 +129,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/peers/{name}/config", get(peer_config))
         .route("/api/peers/{name}/qr", get(peer_qr))
         .route("/api/peers/{name}/rotate", post(rotate_peer))
+        .route("/api/peers/{name}/activity", get(journal::peer_activity))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route(
             "/api/interfaces",

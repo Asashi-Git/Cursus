@@ -29,6 +29,7 @@ pub(super) fn classify(method: &Method, path: &str) -> Option<(&'static str, Str
         ("POST", ["api", "peers", _, "rotate"]) => "client.new_keys",
         ("GET", ["api", "peers", _, "config"]) => "client.download",
         ("GET", ["api", "peers", _, "qr"]) => "client.qr",
+        ("GET", ["api", "peers", _, "activity"]) => "client.activity",
         ("PUT", ["api", "settings"]) => "settings.update",
         ("POST", ["api", "interfaces"]) => "interface.create",
         ("POST", ["api", "interfaces", "import"]) => "interface.import",
@@ -490,6 +491,59 @@ pub(super) async fn put_log_settings(
     commit(&app, &mut st, new).await?;
     tracing::info!(by = %me, enabled = req.enabled, months = req.months, "VPN journal settings changed");
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ActivityQuery {
+    interface: Option<String>,
+    /// Period in days (1 to 92), 7 by default.
+    days: Option<u64>,
+}
+
+/// Activity of one client over the last days, from the VPN journal
+/// (administrators, and only while the journal is on).
+pub(super) async fn peer_activity(
+    AxState(app): AxState<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+    Query(q): Query<ActivityQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let c = caller(&app, &method, &headers).await?;
+    if !c.admin {
+        return Err(forbidden_admin());
+    }
+    let st = app.state.lock().await.clone();
+    let (net, peer) = visible_peer(&st, &c, &name, q.interface.as_deref())?;
+    if !st.vpn_log.enabled {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the VPN client journal is off: turn it on in Settings",
+        ));
+    }
+    let (iface, client) = (net.name().to_string(), peer.name.clone());
+    let days = q.days.unwrap_or(7).clamp(1, 92);
+    let now = state::now();
+    let from = now.saturating_sub(days * 86_400);
+    // Names are plain (letters, digits, - _ .): the JSON text is exact.
+    let needle = format!("\"client\":\"{client}\"");
+    let mut events = Vec::new();
+    tokio::task::block_in_place(|| {
+        app.journal.scan(Kind::Vpn, from, now, &needle, |e| {
+            if e["iface"].as_str() == Some(iface.as_str()) {
+                events.push(e.clone());
+            }
+        })
+    });
+    Ok(Json(json!({
+        "client": client,
+        "iface": iface,
+        "days": days,
+        "from": from,
+        "to": now,
+        "since": st.vpn_log.changed_at,
+        "summary": crate::activity::summarize(events.iter()),
+    })))
 }
 
 #[derive(Deserialize)]
