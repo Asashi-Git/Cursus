@@ -490,3 +490,13 @@ body.operator .admin-only { display: none !important; }
 .logs-table .detail { color: var(--muted); font-size: 12.5px; word-break: break-word; min-width: 180px; max-width: 420px; }
 .logs-empty { padding: 18px 20px; margin: 0; }
 .logs-more { display: flex; justify-content: center; margin-top: 12px; }
+
+/* Filtering dropdown (Logs: client or user) */
+.combo { position: relative; display: block; }
+.combo input { width: 100%; }
+.combo-list { position: absolute; top: calc(100% + 4px); left: 0; min-width: 100%; width: max-content; max-width: 320px; max-height: 260px; overflow-y: auto; z-index: 30; margin: 0; padding: 4px; list-style: none; background: var(--surface); border: 1px solid var(--border-2); border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
+.combo-list li { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 7px 10px; border-radius: 6px; color: var(--text); font-size: 13.5px; font-weight: 400; cursor: pointer; }
+.combo-list li[aria-selected="true"], .combo-list li[data-index]:hover { background: var(--hover); }
+.combo-list mark { background: none; color: inherit; font-weight: 650; text-decoration: underline; text-underline-offset: 2px; }
+.combo-hint { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.combo-list .combo-empty { color: var(--muted); cursor: default; font-size: 12.5px; white-space: normal; }

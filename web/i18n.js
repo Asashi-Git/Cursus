@@ -389,6 +389,7 @@ const FR = {
   "IP, name, domain…": "IP, nom, domaine…",
   "No event matches these filters.": "Aucun événement ne correspond à ces filtres.",
   "Load more": "Afficher plus",
+  "No match: the search keeps the text as typed": "Aucun résultat : la recherche garde le texte tel quel",
   "All interfaces": "Toutes les interfaces",
   "All actions": "Toutes les actions",
   "All events": "Tous les événements",

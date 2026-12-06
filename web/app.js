@@ -1759,7 +1759,7 @@ async function openLogs() {
     ui.ifaces.map((i) => `<option value="${esc(i.interface)}">${esc(i.interface)}</option>`).join("");
   try {
     ui.logs.settings = await api("GET", "/api/logs/settings");
-    ui.logs.users = (await api("GET", "/api/users")).map((u) => u.username);
+    ui.logs.users = await api("GET", "/api/users");
   } catch (err) {
     if (err.status !== 401) toast(err.message, true);
   }
@@ -1781,8 +1781,7 @@ function setLogsKind(kind) {
   f.who.value = "";
   f.what.innerHTML = `<option value="">${esc(t(vpn ? "All events" : "All actions"))}</option>` +
     (vpn ? VPN_KINDS : AUDIT_GROUPS).map(([v, l]) => `<option value="${v}">${esc(t(l))}</option>`).join("");
-  const names = vpn ? ui.peers.map((p) => p.name) : (ui.logs.users || []);
-  $("#logs-who-list").innerHTML = names.map((n) => `<option value="${esc(n)}"></option>`).join("");
+  closeCombo();
   const th = (cols) => `<tr>${cols.map((c) => `<th>${esc(t(c))}</th>`).join("")}</tr>`;
   $("#logs-head").innerHTML = vpn
     ? th(["Time", "Client", "Event", "Destination", "Name", "Details"])
@@ -1791,6 +1790,91 @@ function setLogsKind(kind) {
 }
 
 $$(".logs-tabs button").forEach((b) => b.addEventListener("click", () => setLogsKind(b.dataset.logs)));
+
+// Client / user field: a list that narrows down as you type.
+const combo = { input: $("#logs-filter [name=who]"), list: $("#logs-who-list"), items: [], index: -1 };
+
+/** Clients (with their interface) or accounts (with their role), sorted. */
+function comboChoices() {
+  const choices = ui.logs.kind === "vpn"
+    ? ui.peers.map((p) => ({ value: p.name, hint: p.interface }))
+    : (ui.logs.users || []).map((u) => ({ value: u.username, hint: t(u.role === "admin" ? "Administrator" : "Operator") }));
+  return choices.sort((a, b) => a.value.localeCompare(b.value));
+}
+
+function highlight(text, q) {
+  const i = q ? text.toLowerCase().indexOf(q) : -1;
+  if (i < 0) return esc(text);
+  return `${esc(text.slice(0, i))}<mark>${esc(text.slice(i, i + q.length))}</mark>${esc(text.slice(i + q.length))}`;
+}
+
+function renderCombo() {
+  const q = combo.input.value.trim().toLowerCase();
+  // Names starting with the text first, then those containing it.
+  const all = comboChoices().filter((c) => c.value.toLowerCase().includes(q));
+  combo.items = [
+    ...all.filter((c) => c.value.toLowerCase().startsWith(q)),
+    ...all.filter((c) => !c.value.toLowerCase().startsWith(q)),
+  ].slice(0, 50);
+  combo.index = Math.min(combo.index, combo.items.length - 1);
+  combo.list.innerHTML = combo.items.length
+    ? combo.items.map((c, i) => `<li role="option" id="combo-${i}" data-index="${i}" aria-selected="${i === combo.index}">
+        <span>${highlight(c.value, q)}</span>${c.hint ? `<span class="combo-hint">${esc(c.hint)}</span>` : ""}</li>`).join("")
+    : `<li class="combo-empty">${esc(t("No match: the search keeps the text as typed"))}</li>`;
+  combo.list.classList.remove("hidden");
+  combo.input.setAttribute("aria-expanded", "true");
+  if (combo.index >= 0) {
+    combo.input.setAttribute("aria-activedescendant", `combo-${combo.index}`);
+    $(`#combo-${combo.index}`)?.scrollIntoView({ block: "nearest" });
+  } else {
+    combo.input.removeAttribute("aria-activedescendant");
+  }
+}
+
+function closeCombo() {
+  combo.index = -1;
+  combo.list.classList.add("hidden");
+  combo.input.setAttribute("aria-expanded", "false");
+  combo.input.removeAttribute("aria-activedescendant");
+}
+
+function pickCombo(i) {
+  const c = combo.items[i];
+  if (!c) return;
+  combo.input.value = c.value;
+  closeCombo();
+  loadLogs(true);
+}
+
+combo.input.addEventListener("focus", renderCombo);
+combo.input.addEventListener("input", () => {
+  combo.index = -1;
+  renderCombo();
+});
+combo.input.addEventListener("blur", closeCombo);
+combo.input.addEventListener("keydown", (e) => {
+  const open = !combo.list.classList.contains("hidden");
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (!open) return renderCombo();
+    const n = combo.items.length;
+    if (!n) return;
+    combo.index = e.key === "ArrowDown" ? (combo.index + 1) % n : (combo.index - 1 + n) % n;
+    renderCombo();
+  } else if (e.key === "Enter" && open && combo.index >= 0) {
+    e.preventDefault(); // pick the highlighted name instead of submitting the text
+    pickCombo(combo.index);
+  } else if (e.key === "Escape" && open) {
+    e.preventDefault();
+    closeCombo();
+  }
+});
+// mousedown, not click: the input would lose focus (and close the list) first.
+combo.list.addEventListener("mousedown", (e) => {
+  e.preventDefault();
+  const li = e.target.closest("li[data-index]");
+  if (li) pickCombo(Number(li.dataset.index));
+});
 
 $("#logs-filter").addEventListener("submit", (e) => {
   e.preventDefault();

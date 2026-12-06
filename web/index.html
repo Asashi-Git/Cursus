@@ -440,12 +440,12 @@
         <form id="logs-filter" class="card logs-filter">
           <label>From<input type="date" name="from"></label>
           <label>To<input type="date" name="to"></label>
-          <label><span id="logs-who-label">User</span><input name="who" list="logs-who-list" autocomplete="off"></label>
+          <label class="combo-field"><span id="logs-who-label">User</span>
+            <span class="combo"><input name="who" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="logs-who-list"><ul id="logs-who-list" class="combo-list hidden" role="listbox"></ul></span></label>
           <label>Interface<select name="iface"></select></label>
           <label><span id="logs-what-label">Action</span><select name="what"></select></label>
           <label class="grow">Search<input name="q" type="search" placeholder="IP, name, domain…"></label>
           <button class="btn btn-primary" type="submit">Search</button>
-          <datalist id="logs-who-list"></datalist>
         </form>
         <div class="card table-card">
           <table class="table logs-table">
