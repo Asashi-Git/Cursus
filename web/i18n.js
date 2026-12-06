@@ -534,6 +534,7 @@ const FR = {
   "cannot remove the last administrator": "Impossible de retirer le dernier administrateur",
   "you cannot change your own role": "Vous ne pouvez pas changer votre propre rôle",
   "only an administrator can do this": "Seul un administrateur peut faire cela",
+  "range must be 1h, 12h, 24h, 7d, 30d or 90d": "La période doit être 1 h, 12 h, 24 h, 7 j, 1 mois ou 3 mois",
   "the VPN journal is kept 1 to 12 months": "Le journal VPN est conservé de 1 à 12 mois",
   "unknown journal": "Journal inconnu",
   "request too large": "Requête trop volumineuse",

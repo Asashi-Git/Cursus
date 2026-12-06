@@ -1210,11 +1210,12 @@ function renderMetrics() {
 }
 
 function renderRangePicker() {
-  $$(".range-picker button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.range === ui.range)));
+  $$(".range-picker button[data-range]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.range === ui.range)));
 }
 
 async function loadMetrics() {
   try {
+    if (!RANGES.includes(ui.range)) ui.range = "1h";
     const data = await api("GET", `/api/metrics?range=${ui.range}`);
     if (data.range !== ui.range) return; // a newer range was picked meanwhile
     ui.metrics = data;
@@ -1226,7 +1227,8 @@ async function loadMetrics() {
   }
 }
 
-$$(".range-picker button").forEach((b) =>
+// Chart ranges only (the Logs tabs share the look, not the behaviour).
+$$(".range-picker button[data-range]").forEach((b) =>
   b.addEventListener("click", () => {
     ui.range = b.dataset.range;
     localStorage.setItem("cursus-range", ui.range);

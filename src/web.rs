@@ -2557,7 +2557,10 @@ async fn get_metrics(
     guard(&app, &method, &headers).await?;
     let label = q.range.unwrap_or_else(|| "1h".into());
     let range = metrics::Range::parse(&label).ok_or_else(|| {
-        ApiError::new(StatusCode::BAD_REQUEST, "range must be 1h, 12h, 24h or 7d")
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range must be 1h, 12h, 24h, 7d, 30d or 90d",
+        )
     })?;
     let h = app.metrics.lock().unwrap_or_else(|e| e.into_inner());
     let now = state::now();
