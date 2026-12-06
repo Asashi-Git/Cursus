@@ -707,10 +707,23 @@ async fn me(
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
     let c = caller(&app, &method, &headers).await?;
+    // Only administrators can act on the disk: only they are told about it.
+    let disk = if c.admin {
+        system::disk_space(app.journal.dir()).map(|d| {
+            json!({
+                "free": d.free,
+                "total": d.total,
+                "low": d.free < system::DISK_LOW,
+            })
+        })
+    } else {
+        None
+    };
     Ok(Json(json!({
         "username": c.username,
         "role": if c.admin { state::Role::Admin } else { state::Role::Operator },
         "interfaces": c.interfaces,
+        "disk": disk,
     })))
 }
 

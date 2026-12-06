@@ -449,7 +449,18 @@ pub(super) async fn get_log_settings(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    let (audit_bytes, vpn_bytes) = app.journal.sizes();
+    let disk = crate::system::disk_space(app.journal.dir()).map(|d| {
+        json!({
+            "free": d.free,
+            "total": d.total,
+            "low": d.free < crate::system::DISK_LOW,
+            "audit": audit_bytes,
+            "vpn": vpn_bytes,
+        })
+    });
     Ok(Json(json!({
+        "disk": disk,
         "enabled": log.enabled,
         "months": log.months,
         "changed_at": log.changed_at,

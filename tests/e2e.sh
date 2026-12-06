@@ -296,6 +296,9 @@ code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PUT -d '{"enabled":true,"mont
 iptables -S CURSUS-FWD-wg0 | grep -q -- '--nflog-prefix dns' || fail "no NFLOG rule for DNS"
 sleep 7 # the reader opens its socket within 5 s
 "${C[@]}" -f "$API/api/logs/settings" | grep -q '"error":null' || fail "VPN journal error: $("${C[@]}" "$API/api/logs/settings")"
+"${C[@]}" -f "$API/api/logs/settings" | grep -q '"disk":{"audit":[0-9]*,"free":[1-9][0-9]*,"low":[a-z]*,"total":[1-9]' \
+  || fail "no disk space in the log settings: $("${C[@]}" "$API/api/logs/settings")"
+"${C[@]}" -f "$API/api/me" | grep -q '"disk":{"free":[1-9]' || fail "no disk space for the administrator"
 # A TCP listener on 443 so that the client sends its TLS ClientHello.
 ip netns exec lan python3 -c '
 import socket
@@ -454,6 +457,7 @@ O=(curl -sk -b "$WORK/caroljar" -c "$WORK/caroljar" -H 'X-Cursus: 1' -H 'Content
 "${O[@]}" -f -d "{\"username\":\"carol\",\"password\":\"carol-password-1234\",\"code\":\"$(oathtool --totp -b "$CAROL_SECRET")\"}" \
   "$API/api/login" >/dev/null || fail "operator cannot log in"
 "${O[@]}" -f "$API/api/me" | grep -q '"role":"operator"' || fail "operator role not reported"
+"${O[@]}" -f "$API/api/me" | grep -q '"disk":null' || fail "an operator is told about the disk"
 peers="$("${O[@]}" -f "$API/api/peers")"
 grep -q '"name":"bob-lab"' <<<"$peers" || fail "operator does not see the clients of wg1"
 if grep -q '"name":"alice"' <<<"$peers"; then fail "operator sees a client of wg0"; fi

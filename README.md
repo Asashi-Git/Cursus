@@ -177,6 +177,10 @@ clients, interfaces, settings, users and high availability, updates, configurati
 line has the time, the account, its IP address, the target and the result. Passwords, codes and
 keys are never written.
 
+Beside the journal tabs, a box shows the free space of the disk that holds `/var/lib/cursus` (its
+tooltip gives the size of each journal). When less than 5 GB is left, administrators get a
+warning when they sign in: a full disk stops Cursus from saving its configuration and its journals.
+
 **VPN clients** is off by default. An administrator turns it on in *Settings › VPN client
 journal* with their 2FA code, and chooses how long to keep it (6 months by default, 1 to 12).
 It records:

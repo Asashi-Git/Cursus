@@ -162,6 +162,13 @@
       <div id="replica-banner" class="callout warn hidden" role="status">
         Read-only <strong>secondary</strong> node. Make changes on the primary, which syncs them here.
       </div>
+      <div id="disk-banner" class="callout warn admin-only hidden" role="alert">
+        <div class="row">
+          <span>⚠ <strong>Low disk space on the server:</strong> <span id="disk-banner-free"></span><br>
+            <span>Once the disk is full, Cursus can no longer save its configuration nor write the journals. Free up space, or shorten the retention of the VPN client journal.</span></span>
+          <button class="btn btn-ghost btn-sm" data-action="disk-dismiss" type="button">Dismiss</button>
+        </div>
+      </div>
       <div id="update-banner" class="update-banner admin-only hidden" role="status">
         <div><strong>New version available: <span id="banner-version"></span></strong>
           <span class="muted">You are running <span id="banner-current"></span>.</span></div>
@@ -463,9 +470,16 @@
             <button class="btn btn-ghost" data-action="logs-export" type="button">Export (CSV)</button>
           </div>
         </header>
-        <div class="range-picker logs-tabs" role="tablist" aria-label="Journal">
-          <button type="button" role="tab" data-logs="audit">Web actions</button>
-          <button type="button" role="tab" data-logs="vpn">VPN clients</button>
+        <div class="logs-bar">
+          <div class="range-picker logs-tabs" role="tablist" aria-label="Journal">
+            <button type="button" role="tab" data-logs="audit">Web actions</button>
+            <button type="button" role="tab" data-logs="vpn">VPN clients</button>
+          </div>
+          <div id="logs-disk" class="disk-box hidden" role="group" aria-labelledby="logs-disk-label">
+            <span id="logs-disk-label" class="disk-label">Disk space</span>
+            <span class="disk-meter" aria-hidden="true"><span id="logs-disk-fill"></span></span>
+            <span id="logs-disk-text" class="disk-text"></span>
+          </div>
         </div>
         <div id="logs-vpn-off" class="callout warn hidden">The VPN client journal is off: only the days recorded while it was on are shown. <a href="#settings">Turn it on in Settings.</a></div>
         <form id="logs-filter" class="card logs-filter">

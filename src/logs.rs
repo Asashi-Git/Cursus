@@ -66,6 +66,29 @@ impl Journal {
         }
     }
 
+    /// The folder of the journal files.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Bytes taken by the journal files of each kind: (web actions, VPN clients).
+    pub fn sizes(&self) -> (u64, u64) {
+        let (mut audit, mut vpn) = (0, 0);
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return (0, 0);
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if name.starts_with(Kind::Audit.prefix()) {
+                audit += len;
+            } else if name.starts_with(Kind::Vpn.prefix()) {
+                vpn += len;
+            }
+        }
+        (audit, vpn)
+    }
+
     fn path(&self, kind: Kind, day: &str) -> PathBuf {
         self.dir.join(format!("{}-{day}.jsonl", kind.prefix()))
     }

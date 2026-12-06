@@ -924,6 +924,65 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+/// Space of the file system holding `path`, in bytes.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct DiskSpace {
+    /// What can still be written (as `df` shows it in "Avail").
+    pub free: u64,
+    pub total: u64,
+}
+
+/// Below this, administrators are warned when they sign in.
+pub const DISK_LOW: u64 = 5 << 30;
+
+/// Free and total space of the file system of `path` (the nearest existing folder).
+pub fn disk_space(path: &std::path::Path) -> Option<DiskSpace> {
+    let dir = path.ancestors().find(|p| p.is_dir())?;
+    disk_space_of(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn disk_space_of(dir: &std::path::Path) -> Option<DiskSpace> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `s` a writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    let unit = s.f_frsize as u64;
+    Some(DiskSpace {
+        free: s.f_bavail as u64 * unit,
+        total: s.f_blocks as u64 * unit,
+    })
+}
+
+#[cfg(windows)]
+fn disk_space_of(dir: &std::path::Path) -> Option<DiskSpace> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free: *mut u64,
+            total: *mut u64,
+            all_free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut free, mut total, mut all) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and the three outputs are writable u64s.
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut all) } == 0 {
+        return None;
+    }
+    Some(DiskSpace { free, total })
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn disk_space_of(_dir: &std::path::Path) -> Option<DiskSpace> {
+    None
+}
+
 /// A network interface of that name exists on the host.
 pub fn link_exists(sys: &Sys, name: &str) -> bool {
     sys.ok("ip", &["link", "show", "dev", name])

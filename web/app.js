@@ -93,7 +93,12 @@ async function showApp(username) {
   $("#whoami").textContent = username;
   $("#whoami-2").textContent = username;
   $("#user-initials").textContent = username.replace(/[^A-Za-z0-9]/g, "").slice(0, 2) || "?";
-  setMe(await api("GET", "/api/me"));
+  const me = await api("GET", "/api/me");
+  setMe(me);
+  // Told once, when the session opens (administrators only: the server sends
+  // the disk to them alone).
+  $("#disk-banner").classList.toggle("hidden", !me.disk?.low);
+  if (me.disk?.low) $("#disk-banner-free").textContent = t("{free} left of {total}", { free: bytes(me.disk.free), total: bytes(me.disk.total) });
   await loadSettings();
   route();
   clearInterval(ui.timer);
@@ -1946,6 +1951,7 @@ document.addEventListener("click", (e) => {
     case "new-user": openUserDialog(); break;
     case "logs-more": loadLogs(false); break;
     case "logs-export": exportLogs(); break;
+    case "disk-dismiss": $("#disk-banner").classList.add("hidden"); break;
     case "new-interface": openIfaceDialog(); break;
     case "delete-interface": deleteIface(name); break;
     case "edit-role": openRoleDialog(name); break;
@@ -2016,7 +2022,23 @@ async function openLogs() {
   } catch (err) {
     if (err.status !== 401) toast(err.message, true);
   }
+  renderDisk(ui.logs.settings?.disk);
   setLogsKind(ui.logs.kind);
+}
+
+/** Space left on the server, beside the journal tabs. */
+function renderDisk(d) {
+  const box = $("#logs-disk");
+  box.classList.toggle("hidden", !d || !d.total);
+  if (!d || !d.total) return;
+  box.classList.toggle("low", d.low);
+  const used = Math.min(100, Math.max(0, Math.round(((d.total - d.free) / d.total) * 100)));
+  $("#logs-disk-fill").style.width = `${used}%`;
+  $("#logs-disk-text").textContent = (d.low ? "⚠ " : "") +
+    t("{free} free of {total}", { free: bytes(d.free), total: bytes(d.total) });
+  box.title = t("Journals: web actions {audit}, VPN clients {vpn}. A warning is shown at sign-in below 5 GB.", {
+    audit: bytes(d.audit), vpn: bytes(d.vpn),
+  });
 }
 
 function setLogsKind(kind) {

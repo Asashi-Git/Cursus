@@ -481,7 +481,19 @@ body.operator .admin-only { display: none !important; }
 .vpnlog-card h3 { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .gdpr { margin: 0; }
 .gdpr ul { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
-.logs-tabs { margin-bottom: 14px; }
+.logs-bar { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: stretch; margin-bottom: 14px; }
+.disk-box {
+  display: inline-flex; align-items: center; gap: 10px; padding: 3px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); font-size: 13px; color: var(--muted);
+}
+.disk-box.hidden { display: none; }
+.disk-label { color: var(--text); font-weight: 500; }
+.disk-meter { width: 120px; height: 6px; border-radius: 3px; background: var(--grid); overflow: hidden; }
+.disk-meter > span { display: block; height: 100%; border-radius: 3px; background: var(--series-1); }
+.disk-box.low { border-color: var(--warn-border); background: var(--warn-bg); }
+.disk-box.low .disk-meter > span { background: var(--warn); }
+.disk-box.low .disk-text { color: var(--warn-text); }
+.disk-text { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .logs-filter { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 14px; }
 .logs-filter label { min-width: 130px; }
 .logs-filter label.grow { flex: 1; min-width: 200px; }
