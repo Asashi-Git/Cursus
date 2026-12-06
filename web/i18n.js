@@ -393,6 +393,7 @@ const FR = {
   "No event matches these filters.": "Aucun événement ne correspond à ces filtres.",
   "Load more": "Afficher plus",
   "Details and activity": "Détails et activité",
+  "Download config": "Télécharger la config",
   "online": "en ligne",
   "offline": "hors ligne",
   "Status": "État",

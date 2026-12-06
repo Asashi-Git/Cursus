@@ -616,7 +616,7 @@ function renderClients() {
         <td>${ago(p.latest_handshake)}</td>
         <td><span class="sub">↓ ${bytes(p.rx_bytes)}</span><span class="sub">↑ ${bytes(p.tx_bytes)}</span></td>
         <td class="right">
-          <button class="btn btn-ghost btn-sm" data-action="show-config" data-name="${key}">Config</button>
+          <button class="btn btn-ghost btn-sm" data-action="show-config" data-name="${key}">${esc(t("Download config"))}</button>
           <button class="btn btn-ghost btn-sm" data-action="edit-client" data-name="${key}">${esc(t("Edit"))}</button>
           <button class="btn btn-ghost btn-sm" data-action="toggle-client" data-name="${key}">${esc(t(p.enabled ? "Disable" : "Enable"))}</button>
           <button class="btn btn-ghost btn-sm" data-action="rotate-client" data-name="${key}">${esc(t("Keys"))}</button>
