@@ -508,3 +508,6 @@ body.operator .admin-only { display: none !important; }
 .first-totp code { word-break: break-all; }
 .first-options { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
 .first-options legend { color: var(--muted); font-size: 13px; font-weight: 500; padding: 0; margin-bottom: 8px; }
+
+/* Client list: same width for every interface tag, so that the IPs line up */
+.iface-tag.fixed { min-width: calc(var(--iface-ch, 3) * 1ch + 14px); text-align: center; }

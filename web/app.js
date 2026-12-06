@@ -574,6 +574,8 @@ function renderClients() {
   const rows = ui.peers.filter((p) => !q || p.name.toLowerCase().includes(q) || p.ip.includes(q)
     || (p.description || "").toLowerCase().includes(q));
   $("#clients-empty").classList.toggle("hidden", ui.peers.length > 0);
+  // Interface tags as wide as the longest name: the IPs line up after them.
+  $("#clients-body").style.setProperty("--iface-ch", String(Math.max(1, ...ui.peers.map((p) => p.interface.length))));
   $("#clients-body").innerHTML = rows
     .map((p) => {
       const dot = !p.enabled || p.expired ? "off" : p.online ? "on" : "";
@@ -596,7 +598,7 @@ function renderClients() {
       return `<tr>
         <td><div class="client-name"><span class="dot ${dot}"></span><div>${n}<span class="badges">${badges.join("")}</span>
           <span class="sub">${sub}</span></div></div></td>
-        <td class="mono">${(ui.status?.interfaces?.length || 1) > 1 ? `<span class="iface-tag">${esc(p.interface)}</span> ` : ""}${esc(p.ip)}${p.ip6 ? `<span class="sub mono">${esc(p.ip6)}</span>` : ""}${p.routed_networks.length ? `<span class="sub mono">+ ${esc(p.routed_networks.join(", "))}</span>` : ""}</td>
+        <td class="mono">${(ui.status?.interfaces?.length || 1) > 1 ? `<span class="iface-tag fixed">${esc(p.interface)}</span> ` : ""}${esc(p.ip)}${p.ip6 ? `<span class="sub mono">${esc(p.ip6)}</span>` : ""}${p.routed_networks.length ? `<span class="sub mono">+ ${esc(p.routed_networks.join(", "))}</span>` : ""}</td>
         <td>${mode}</td>
         <td>${ago(p.latest_handshake)}</td>
         <td><span class="sub">↓ ${bytes(p.rx_bytes)}</span><span class="sub">↑ ${bytes(p.tx_bytes)}</span></td>
