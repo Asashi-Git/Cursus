@@ -1,7 +1,9 @@
 //! Cursus: WireGuard server manager with a 2FA-protected web interface.
 
 mod auth;
+mod capture;
 mod cluster;
+mod logs;
 mod metrics;
 mod state;
 mod system;

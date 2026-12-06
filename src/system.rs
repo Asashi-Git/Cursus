@@ -407,7 +407,81 @@ const LEGACY_CHAINS: [(&str, &str, &str); 3] = [
 ];
 const LEGACY_NFT_TABLE: &str = "cursus";
 
-pub fn nft_ruleset(st: &Net, wan: &str) -> String {
+/// Copies for the VPN client journal (read by `capture`): DNS queries in
+/// clear, the first data packets of HTTPS connections (site name), and the
+/// first packet of every connection. Only copies: packets are not changed.
+/// (match, prefix, bytes copied)
+fn log_matches() -> [(LogMatch, &'static str, u16); 3] {
+    [
+        (LogMatch::Dns, "dns", 512),
+        (LogMatch::TlsHello, "tls", 2048),
+        (LogMatch::New, "new", 64),
+    ]
+}
+
+#[derive(Clone, Copy)]
+enum LogMatch {
+    Dns,
+    TlsHello,
+    New,
+}
+
+fn nft_log_rule(m: LogMatch, prefix: &str, size: u16, wg: &str) -> String {
+    let what = match m {
+        LogMatch::Dns => "udp dport 53",
+        // SYN, ACK, then the ClientHello (one or two segments).
+        LogMatch::TlsHello => "tcp dport 443 ct original packets 3-6 meta length 80-65535",
+        LogMatch::New => "ct state new",
+    };
+    let g = crate::capture::NFLOG_GROUP;
+    format!("iifname \"{wg}\" {what} log prefix \"{prefix}\" group {g} snaplen {size}")
+}
+
+fn iptables_log_rule(m: LogMatch, prefix: &str, size: u16, wg: &str) -> Vec<String> {
+    let what: &[&str] = match m {
+        LogMatch::Dns => &["-p", "udp", "--dport", "53"],
+        LogMatch::TlsHello => &[
+            "-p",
+            "tcp",
+            "--dport",
+            "443",
+            "-m",
+            "connbytes",
+            "--connbytes",
+            "3:6",
+            "--connbytes-dir",
+            "original",
+            "--connbytes-mode",
+            "packets",
+            "-m",
+            "length",
+            "--length",
+            "80:65535",
+        ],
+        LogMatch::New => &["-m", "conntrack", "--ctstate", "NEW"],
+    };
+    let mut v: Vec<String> = ["-i", wg].iter().map(|s| s.to_string()).collect();
+    v.extend(what.iter().map(|s| s.to_string()));
+    let g = crate::capture::NFLOG_GROUP.to_string();
+    let size = size.to_string();
+    v.extend(
+        [
+            "-j",
+            "NFLOG",
+            "--nflog-group",
+            &g,
+            "--nflog-prefix",
+            prefix,
+            "--nflog-size",
+            &size,
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    v
+}
+
+pub fn nft_ruleset(st: &Net, wan: &str, log: bool) -> String {
     let s = &st.settings;
     let wg = &s.interface;
     let table = fw_names(wg).nft_table;
@@ -416,10 +490,22 @@ pub fn nft_ruleset(st: &Net, wan: &str) -> String {
     r.push_str(&format!("table inet {table}\ndelete table inet {table}\n"));
     r.push_str(&format!("table inet {table} {{\n"));
     r.push_str("  chain input {\n    type filter hook input priority filter - 5; policy accept;\n");
+    if log {
+        // DNS queries to a resolver running on this server.
+        r.push_str(&format!(
+            "    {}\n",
+            nft_log_rule(LogMatch::Dns, "dns", 512, wg)
+        ));
+    }
     r.push_str(&format!("    udp dport {} accept\n  }}\n", s.listen_port));
     r.push_str(
         "  chain forward {\n    type filter hook forward priority filter - 5; policy accept;\n",
     );
+    if log {
+        for (m, prefix, size) in log_matches() {
+            r.push_str(&format!("    {}\n", nft_log_rule(m, prefix, size, wg)));
+        }
+    }
     for rule in forward_rules(st) {
         r.push_str(&format!("    {}\n", nft_rule(&rule, wg)));
     }
@@ -457,7 +543,7 @@ pub const IPT6: &str = "ip6tables";
 /// both families go to iptables and, with IPv6 on, to ip6tables.
 pub type IptRule = (&'static str, &'static str, String, Vec<String>);
 
-pub fn iptables_rules(st: &Net, wan: &str) -> Vec<IptRule> {
+pub fn iptables_rules(st: &Net, wan: &str, log: bool) -> Vec<IptRule> {
     let s = &st.settings;
     let names = fw_names(&s.interface);
     let bins_for = |f: Family| -> Vec<&'static str> {
@@ -473,10 +559,25 @@ pub fn iptables_rules(st: &Net, wan: &str) -> Vec<IptRule> {
         .into_iter()
         .map(String::from)
         .collect();
-    let mut v: Vec<IptRule> = bins_for(Family::Any)
-        .into_iter()
-        .map(|b| (b, "filter", names.input.clone(), input.clone()))
-        .collect();
+    let mut v: Vec<IptRule> = Vec::new();
+    let wg = s.interface.as_str();
+    if log {
+        let dns = iptables_log_rule(LogMatch::Dns, "dns", 512, wg);
+        for b in bins_for(Family::Any) {
+            v.push((b, "filter", names.input.clone(), dns.clone()));
+        }
+    }
+    for b in bins_for(Family::Any) {
+        v.push((b, "filter", names.input.clone(), input.clone()));
+    }
+    if log {
+        for (m, prefix, size) in log_matches() {
+            let args = iptables_log_rule(m, prefix, size, wg);
+            for b in bins_for(Family::Any) {
+                v.push((b, "filter", names.forward.clone(), args.clone()));
+            }
+        }
+    }
     for rule in forward_rules(st) {
         let args = iptables_rule(&rule, &s.interface);
         for b in bins_for(rule.family) {
@@ -569,7 +670,8 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
             teardown_net(sys, n)?;
             continue;
         }
-        let r = apply_net(sys, n).with_context(|| format!("interface {}", n.name()))?;
+        let r = apply_net(sys, n, st.vpn_log.enabled)
+            .with_context(|| format!("interface {}", n.name()))?;
         backend = r.backend;
         warnings.extend(r.warnings.into_iter().map(|w| format!("{}: {w}", n.name())));
     }
@@ -582,7 +684,7 @@ pub fn apply(sys: &Sys, st: &State) -> Result<ApplyReport> {
 
 /// Configure one WireGuard interface: link, keys and peers, addresses,
 /// site routes and firewall.
-pub fn apply_net(sys: &Sys, st: &Net) -> Result<ApplyReport> {
+pub fn apply_net(sys: &Sys, st: &Net, log: bool) -> Result<ApplyReport> {
     let s = &st.settings;
     let mut warnings = Vec::new();
     let net = detect_net(sys, s);
@@ -635,10 +737,10 @@ pub fn apply_net(sys: &Sys, st: &Net) -> Result<ApplyReport> {
             sys.run(
                 "nft",
                 &["-f", "-"],
-                Some(&nft_ruleset(st, &net.wan_interface)),
+                Some(&nft_ruleset(st, &net.wan_interface, log)),
             )?;
         }
-        FirewallBackend::Iptables => apply_iptables(sys, st, &net.wan_interface)?,
+        FirewallBackend::Iptables => apply_iptables(sys, st, &net.wan_interface, log)?,
         FirewallBackend::None => {
             warnings.push("no firewall backend: forwarding rules not managed".into())
         }
@@ -714,7 +816,7 @@ fn hooks(iface: &str) -> [(&'static str, String, &'static str); 3] {
     ]
 }
 
-fn apply_iptables(sys: &Sys, st: &Net, wan: &str) -> Result<()> {
+fn apply_iptables(sys: &Sys, st: &Net, wan: &str, log: bool) -> Result<()> {
     let iface = st.settings.interface.as_str();
     let mut bins = vec![IPT4];
     if st.settings.ipv6 {
@@ -739,7 +841,7 @@ fn apply_iptables(sys: &Sys, st: &Net, wan: &str) -> Result<()> {
         // IPv6 turned off: leave no rule of this interface in ip6tables.
         remove_iptables_chains(sys, IPT6, iface);
     }
-    for (bin, table, chain, rule) in iptables_rules(st, wan) {
+    for (bin, table, chain, rule) in iptables_rules(st, wan, log) {
         let mut args = vec!["-w", "-t", table, "-A", chain.as_str()];
         args.extend(rule.iter().map(String::as_str));
         sys.run(bin, &args, None)?;
@@ -1329,14 +1431,51 @@ mod tests {
     }
 
     #[test]
+    fn journal_copies_come_first_and_only_when_enabled() {
+        let s = state_with(Settings::default());
+        assert!(!nft_ruleset(&s, "eth0", false).contains("log "));
+        assert!(iptables_rules(&s, "eth0", false)
+            .iter()
+            .all(|(_, _, _, r)| !r.contains(&"NFLOG".to_string())));
+        let nft = nft_ruleset(&s, "eth0", true);
+        let fwd = nft.split("chain forward").nth(1).unwrap();
+        let first = fwd.lines().nth(2).unwrap().trim();
+        assert_eq!(
+            first,
+            "iifname \"wg0\" udp dport 53 log prefix \"dns\" group 4718 snaplen 512"
+        );
+        assert!(fwd.contains("ct original packets 3-6 meta length 80-65535 log prefix \"tls\""));
+        assert!(fwd.find("prefix \"new\"").unwrap() < fwd.find("iifname \"wg0\" accept").unwrap());
+        let input = nft
+            .split("chain input")
+            .nth(1)
+            .unwrap()
+            .split("chain forward")
+            .next()
+            .unwrap();
+        assert!(input.contains("prefix \"dns\""));
+        let ipt: Vec<String> = iptables_rules(&s, "eth0", true)
+            .into_iter()
+            .filter(|(b, _, c, _)| *b == IPT4 && c == "CURSUS-FWD-wg0")
+            .map(|(_, _, _, r)| r.join(" "))
+            .collect();
+        assert_eq!(
+            ipt[0],
+            "-i wg0 -p udp --dport 53 -j NFLOG --nflog-group 4718 --nflog-prefix dns --nflog-size 512"
+        );
+        assert!(ipt[1].contains("-m connbytes --connbytes 3:6"));
+        assert!(ipt[2].starts_with("-i wg0 -m conntrack --ctstate NEW -j NFLOG"));
+    }
+
+    #[test]
     fn routed_mode_never_masquerades() {
         let s = state_with(Settings::default());
-        let nft = nft_ruleset(&s, "eth0");
+        let nft = nft_ruleset(&s, "eth0", false);
         assert!(!nft.contains("masquerade"));
         assert!(nft.contains("iifname \"wg0\" accept"));
         assert!(nft.contains("oifname \"wg0\" ct state established,related accept"));
         assert!(nft.contains("udp dport 51820 accept"));
-        assert!(iptables_rules(&s, "eth0")
+        assert!(iptables_rules(&s, "eth0", false)
             .iter()
             .all(|(_, _, _, r)| !r.contains(&"MASQUERADE".to_string())));
     }
@@ -1358,7 +1497,7 @@ mod tests {
             restrict: true,
             ..Default::default()
         });
-        let rules = iptables_rules(&st, "eth0");
+        let rules = iptables_rules(&st, "eth0", false);
         let v6: Vec<String> = rules
             .iter()
             .filter(|(b, _, c, _)| *b == IPT6 && c == "CURSUS-FWD-wg0")
@@ -1383,7 +1522,7 @@ mod tests {
             .iter()
             .any(|(b, _, c, _)| *b == IPT6 && c == "CURSUS-IN-wg0"));
 
-        let nft = nft_ruleset(&st, "eth0");
+        let nft = nft_ruleset(&st, "eth0", false);
         assert!(nft.contains("ip6 saddr fd12:3456:789a::2/128 drop"));
         assert!(nft.contains("oifname \"eth0\" ip6 saddr fd12:3456:789a::/64 masquerade"));
         assert!(
@@ -1392,11 +1531,11 @@ mod tests {
         );
 
         st.settings.nat6 = false;
-        assert!(!iptables_rules(&st, "eth0")
+        assert!(!iptables_rules(&st, "eth0", false)
             .iter()
             .any(|(_, t, _, _)| *t == "nat"));
         st.settings.ipv6 = false;
-        assert!(iptables_rules(&st, "eth0")
+        assert!(iptables_rules(&st, "eth0", false)
             .iter()
             .all(|(b, _, _, _)| *b == IPT4));
     }
@@ -1406,7 +1545,7 @@ mod tests {
     }
 
     fn rules_text(st: &Net) -> Vec<String> {
-        iptables_rules(st, "eth0")
+        iptables_rules(st, "eth0", false)
             .into_iter()
             .filter(|(b, _, c, _)| *b == IPT4 && c == "CURSUS-FWD-wg0")
             .map(|(_, _, _, r)| r.join(" "))
@@ -1454,7 +1593,7 @@ mod tests {
                 "-o wg0 -d 192.168.50.0/24 -j ACCEPT",
             ]
         );
-        let nft = nft_ruleset(&st, "eth0");
+        let nft = nft_ruleset(&st, "eth0", false);
         assert!(nft.contains("iifname \"wg0\" ip saddr 10.0.0.2/32 drop"));
         assert!(!nft.contains("192.168.70.0"), "disabled peer has no rule");
 
@@ -1469,9 +1608,9 @@ mod tests {
             nat: true,
             ..Settings::default()
         });
-        let nft = nft_ruleset(&s, "eth0");
+        let nft = nft_ruleset(&s, "eth0", false);
         assert!(nft.contains("oifname \"eth0\" ip saddr 10.0.0.0/24 masquerade"));
-        let nat: Vec<_> = iptables_rules(&s, "eth0")
+        let nat: Vec<_> = iptables_rules(&s, "eth0", false)
             .into_iter()
             .filter(|(_, t, _, _)| *t == "nat")
             .collect();

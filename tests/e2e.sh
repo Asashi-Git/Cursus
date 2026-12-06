@@ -278,10 +278,57 @@ if ip -6 addr show dev wg0 scope global | grep -q inet6; then fail "IPv6 address
 if ip6tables -S 2>/dev/null | grep -q CURSUS; then fail "ip6tables rules left after disabling IPv6"; fi
 [ "$(seen_by_lan)" = "10.0.0.2" ] || fail "IPv4 broken after disabling IPv6"
 
+step "Journal of web actions: who did what, without secrets"
+LOGS="$(dirname "$STATE")/logs"
+"${C[@]}" -f "$API/api/logs/audit?what=client&who=admin" | grep -q '"action":"client.create".*"target":"alice"\|"target":"alice".*"action":"client.create"' \
+  || fail "client creation not journaled: $("${C[@]}" "$API/api/logs/audit?what=client")"
+"${C[@]}" -f "$API/api/logs/audit?what=login" | grep -q '"ok":false' || fail "failed sign-in not journaled"
+if grep -rqF -e "$PASS" -e "bob-password-1234" "$LOGS"; then fail "a password reached the journal"; fi
+stat -c '%a' "$LOGS" | grep -qx 700 || fail "journal directory is not private"
+"${C[@]}" -f "$API/api/logs/audit?format=csv" | head -1 | grep -qx 't,user,ip,action,target,ok,error,detail' \
+  || fail "CSV export broken"
+
+step "VPN client journal: connections, DNS queries and HTTPS site names"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PUT -d '{"enabled":true,"months":6,"code":"000000"}' "$API/api/logs/settings")
+[ "$code" = 403 ] || fail "VPN journal turned on without the 2FA code ($code)"
+"${C[@]}" -f -o /dev/null -X PUT -d "{\"enabled\":true,\"months\":6,\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
+  "$API/api/logs/settings" || fail "cannot turn the VPN journal on"
+iptables -S CURSUS-FWD-wg0 | grep -q -- '--nflog-prefix dns' || fail "no NFLOG rule for DNS"
+sleep 7 # the reader opens its socket within 5 s
+"${C[@]}" -f "$API/api/logs/settings" | grep -q '"error":null' || fail "VPN journal error: $("${C[@]}" "$API/api/logs/settings")"
+# A TCP listener on 443 so that the client sends its TLS ClientHello.
+ip netns exec lan python3 -c '
+import socket
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("192.168.100.2", 443)); s.listen()
+while True:
+    c, _ = s.accept(); c.recv(4096); c.close()' &
+TLS_PID=$!
+sleep 1
+# DNS query for e2e-test.example (type A) to a resolver on the LAN.
+ip netns exec client bash -c \
+  'printf "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x08e2e-test\x07example\x00\x00\x01\x00\x01" >/dev/udp/192.168.100.2/53'
+ip netns exec client curl -sk --max-time 3 --resolve sni-test.example:443:192.168.100.2 https://sni-test.example/ >/dev/null || true
+[ "$(seen_by_lan)" = "10.0.0.2" ] || fail "client traffic broken by the VPN journal"
+# Events are written once their minute is over.
+vpnlog() { "${C[@]}" -f "$API/api/logs/vpn?who=alice&what=$1"; }
+for _ in $(seq 30); do
+  vpnlog dns | grep -q '"name":"e2e-test.example A"' && vpnlog tls | grep -q '"name":"sni-test.example"' && break
+  sleep 3
+done
+vpnlog dns | grep -q '"name":"e2e-test.example A"' || fail "DNS query not journaled: $(vpnlog dns)"
+vpnlog tls | grep -q '"name":"sni-test.example"' || fail "HTTPS site name not journaled: $(vpnlog tls)"
+vpnlog flow | grep -q '"dst":"192.168.100.2"' && vpnlog flow | grep -q '"port":8000' || fail "connection not journaled: $(vpnlog flow)"
+vpnlog dns | grep -q '"iface":"wg0"' || fail "interface missing from VPN events"
+kill "$TLS_PID" 2>/dev/null || true
+"${C[@]}" -f "$API/api/logs/audit?what=logs" | grep -q '"action":"logs.view_vpn"' || fail "consultation of the VPN journal not journaled"
+ls "$LOGS"/vpn-*.jsonl >/dev/null || fail "no VPN journal file"
+
 step "nftables backend renders and loads"
 if command -v nft >/dev/null; then
   "${C[@]}" -f -X PUT -d '{"firewall":"nftables"}' "$API/api/settings" >/dev/null
   nft list table inet cursus_wg0 | grep -q 'iifname "wg0" accept' || fail "nft table not loaded"
+  nft list table inet cursus_wg0 | grep -q 'log prefix "dns" group 4718' || fail "nft journal rules not loaded"
   "${C[@]}" -f -X PUT -d '{"firewall":"auto"}' "$API/api/settings" >/dev/null
   nft delete table inet cursus_wg0 2>/dev/null || true
 fi
@@ -405,6 +452,9 @@ expect 403 POST /api/interfaces "{\"name\":\"wg7\",\"listen_port\":51827,\"code\
 expect 403 POST /api/interfaces/wg1/state "{\"enabled\":false,\"code\":\"$(totp)\"}"
 expect 403 GET /api/cluster
 expect 403 POST /api/update
+expect 403 GET /api/logs/audit
+expect 403 GET /api/logs/vpn
+expect 403 GET /api/logs/settings
 "${O[@]}" -f "$API/api/settings?interface=wg1" >/dev/null || fail "operator cannot read the client defaults of wg1"
 "${O[@]}" -f -d '{"name":"carol-phone","mode":"full"}' "$API/api/peers" >"$WORK/carol-phone.json" \
   || fail "operator cannot create a client"

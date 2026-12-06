@@ -184,8 +184,8 @@ async function logout() {
 
 // --- Routing -------------------------------------------------------------------
 
-const VIEWS = ["dashboard", "clients", "interfaces", "settings", "ha", "users", "account"];
-const ADMIN_VIEWS = ["interfaces", "settings", "ha", "users"];
+const VIEWS = ["dashboard", "clients", "interfaces", "settings", "ha", "logs", "users", "account"];
+const ADMIN_VIEWS = ["interfaces", "settings", "ha", "logs", "users"];
 
 const isAdmin = () => ui.me?.role === "admin";
 
@@ -205,7 +205,8 @@ function route() {
   $$(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
   const link = $(`.sidebar nav a[data-view="${view}"]`);
   $("#page-title").textContent = link ? link.textContent.trim() : view === "account" ? t("My account") : "Cursus";
-  if (view === "settings") fillSettings();
+  if (view === "settings") { fillSettings(); loadVpnLog(); }
+  if (view === "logs") openLogs();
   if (view === "users") loadUsers();
   if (view === "interfaces") renderIfaces();
   if (view === "ha") loadHa();
@@ -1690,6 +1691,8 @@ document.addEventListener("click", (e) => {
     case "close-user-menu": closeUserMenu(); break;
     case "new-client": openClientDialog(null); break;
     case "new-user": openUserDialog(); break;
+    case "logs-more": loadLogs(false); break;
+    case "logs-export": exportLogs(); break;
     case "new-interface": openIfaceDialog(); break;
     case "delete-interface": deleteIface(name); break;
     case "edit-role": openRoleDialog(name); break;
@@ -1705,6 +1708,223 @@ document.addEventListener("click", (e) => {
     case "dismiss-update": dismissUpdate(); break;
     case "check-update": checkUpdate(el); break;
     case "copy": copy(el.dataset.copy ?? $(`#${el.dataset.copyFrom}`).textContent); break;
+  }
+});
+
+// --- Logs ----------------------------------------------------------------------
+
+const AUDIT_GROUPS = [
+  ["login", "Sign-in"], ["logout", "Sign-out"], ["account", "Account"], ["user", "Users"],
+  ["client", "Clients"], ["interface", "Interfaces"], ["settings", "Settings"],
+  ["cluster", "High availability"], ["update", "Updates"], ["logs", "Logs"],
+];
+const ACTION_LABELS = {
+  "login": "Sign-in", "logout": "Sign-out", "account.password": "Password changed",
+  "user.create": "User created", "user.role": "Role changed", "user.delete": "User deleted",
+  "user.reset_2fa": "2FA reset", "client.create": "Client created", "client.update": "Client changed",
+  "client.delete": "Client revoked", "client.new_keys": "New client keys", "client.download": "Configuration downloaded",
+  "client.qr": "QR code shown", "settings.update": "Settings changed", "interface.create": "Interface created",
+  "interface.import": "Interface imported", "interface.rename": "Interface renamed", "interface.delete": "Interface deleted",
+  "interface.state": "Interface started or stopped", "interface.export": "Interface exported", "update.run": "Software update",
+  "cluster.configure": "High availability changed", "cluster.sync": "Sync requested", "cluster.promote": "Promoted to primary",
+  "cluster.demote": "Back to secondary", "logs.settings": "VPN journal settings", "logs.view_vpn": "VPN journal consulted",
+};
+const VPN_KINDS = [
+  ["connect", "Connection"], ["disconnect", "Disconnection"], ["roam", "Public IP changed"],
+  ["flow", "Connection opened"], ["dns", "DNS query"], ["tls", "HTTPS site"],
+];
+
+ui.logs = { kind: "audit", next: null, count: 0 };
+
+const dayInput = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const logTime = (t) => new Date(t * 1000).toLocaleString(LOCALE, {
+  day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
+});
+function duration(s) {
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${Math.floor(s / 3600)} h ${String(Math.round((s % 3600) / 60)).padStart(2, "0")}`;
+}
+
+async function openLogs() {
+  const f = $("#logs-filter");
+  if (!f.from.value) {
+    const today = new Date();
+    f.to.value = dayInput(today);
+    f.from.value = dayInput(new Date(today.getTime() - 6 * 86400000));
+  }
+  f.iface.innerHTML = `<option value="">${esc(t("All interfaces"))}</option>` +
+    ui.ifaces.map((i) => `<option value="${esc(i.interface)}">${esc(i.interface)}</option>`).join("");
+  try {
+    ui.logs.settings = await api("GET", "/api/logs/settings");
+    ui.logs.users = (await api("GET", "/api/users")).map((u) => u.username);
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, true);
+  }
+  setLogsKind(ui.logs.kind);
+}
+
+function setLogsKind(kind) {
+  ui.logs.kind = kind;
+  const vpn = kind === "vpn";
+  $$(".logs-tabs button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.logs === kind)));
+  const s = ui.logs.settings;
+  $("#logs-intro").textContent = vpn
+    ? t("Sessions, connections, DNS queries and HTTPS sites of the VPN clients, kept {n} months.", { n: s?.months ?? 6 })
+    : t("Actions in the web interface, kept 12 months.");
+  $("#logs-vpn-off").classList.toggle("hidden", !vpn || !s || s.enabled);
+  $("#logs-who-label").textContent = t(vpn ? "Client" : "User");
+  $("#logs-what-label").textContent = t(vpn ? "Event" : "Action");
+  const f = $("#logs-filter");
+  f.who.value = "";
+  f.what.innerHTML = `<option value="">${esc(t(vpn ? "All events" : "All actions"))}</option>` +
+    (vpn ? VPN_KINDS : AUDIT_GROUPS).map(([v, l]) => `<option value="${v}">${esc(t(l))}</option>`).join("");
+  const names = vpn ? ui.peers.map((p) => p.name) : (ui.logs.users || []);
+  $("#logs-who-list").innerHTML = names.map((n) => `<option value="${esc(n)}"></option>`).join("");
+  const th = (cols) => `<tr>${cols.map((c) => `<th>${esc(t(c))}</th>`).join("")}</tr>`;
+  $("#logs-head").innerHTML = vpn
+    ? th(["Time", "Client", "Event", "Destination", "Name", "Details"])
+    : th(["Time", "User", "IP address", "Action", "Target", "Result", "Details"]);
+  loadLogs(true);
+}
+
+$$(".logs-tabs button").forEach((b) => b.addEventListener("click", () => setLogsKind(b.dataset.logs)));
+
+$("#logs-filter").addEventListener("submit", (e) => {
+  e.preventDefault();
+  loadLogs(true);
+});
+
+function logParams() {
+  const f = $("#logs-filter");
+  const p = new URLSearchParams();
+  if (f.from.value) p.set("from", String(Math.floor(new Date(`${f.from.value}T00:00:00`).getTime() / 1000)));
+  if (f.to.value) p.set("to", String(Math.floor(new Date(`${f.to.value}T23:59:59`).getTime() / 1000)));
+  for (const k of ["who", "iface", "what", "q"]) if (f[k].value.trim()) p.set(k, f[k].value.trim());
+  return p;
+}
+
+async function loadLogs(reset) {
+  const p = logParams();
+  p.set("limit", "200");
+  if (!reset && ui.logs.next) p.set("cursor", ui.logs.next);
+  try {
+    const r = await api("GET", `/api/logs/${ui.logs.kind}?${p}`);
+    const rows = r.events.map(ui.logs.kind === "vpn" ? vpnRow : auditRow).join("");
+    if (reset) {
+      $("#logs-body").innerHTML = rows;
+      ui.logs.count = 0;
+    } else {
+      $("#logs-body").insertAdjacentHTML("beforeend", rows);
+    }
+    ui.logs.count += r.events.length;
+    ui.logs.next = r.next;
+    $("#logs-more").classList.toggle("hidden", !r.next);
+    $("#logs-empty").classList.toggle("hidden", ui.logs.count > 0);
+  } catch (err) {
+    if (err.status !== 401) toast(tError(err.message), true);
+  }
+}
+
+function detailText(d) {
+  if (!d || typeof d !== "object") return "";
+  return Object.entries(d)
+    .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`)
+    .join(" · ");
+}
+
+function auditRow(e) {
+  const result = e.ok
+    ? `<span class="badge ok">${esc(t("OK"))}</span>`
+    : `<span class="badge disabled">${esc(t("Failed"))}</span> <span class="detail">${esc(tError(e.error || ""))}</span>`;
+  return `<tr>
+    <td class="when mono">${esc(logTime(e.t))}</td>
+    <td>${esc(e.user || "–")}</td>
+    <td class="mono">${esc(e.ip || "")}</td>
+    <td>${esc(t(ACTION_LABELS[e.action] || e.action))}</td>
+    <td class="mono">${esc(e.target || "")}</td>
+    <td>${result}</td>
+    <td class="detail mono">${esc(detailText(e.detail))}</td></tr>`;
+}
+
+function vpnRow(e) {
+  const label = (VPN_KINDS.find(([k]) => k === e.kind) || [e.kind, e.kind])[1];
+  let dest = "";
+  const details = [];
+  if (e.kind === "connect" || e.kind === "disconnect" || e.kind === "roam") {
+    dest = e.endpoint ? t("from {ip}", { ip: e.endpoint }) : "";
+    if (e.kind === "roam" && e.previous) details.push(t("before: {ip}", { ip: e.previous }));
+    if (e.kind === "disconnect") {
+      details.push(t("connected {d}", { d: duration(e.duration || 0) }));
+      details.push(`↓ ${bytes(e.rx || 0)} ↑ ${bytes(e.tx || 0)}`);
+    }
+  } else {
+    dest = `${e.dst}${e.port ? `:${e.port}` : ""} ${e.proto || ""}`;
+  }
+  if (e.count > 1) details.push(t("{n} times in the minute", { n: e.count }));
+  const tag = (ui.ifaces.length > 1 && e.iface) ? ` <span class="iface-tag">${esc(e.iface)}</span>` : "";
+  return `<tr>
+    <td class="when mono">${esc(logTime(e.t))}</td>
+    <td>${esc(e.client)}${tag}</td>
+    <td>${esc(t(label))}</td>
+    <td class="mono">${esc(dest)}</td>
+    <td class="mono">${esc(e.name || "")}</td>
+    <td class="detail">${esc(details.join(" · "))}</td></tr>`;
+}
+
+function exportLogs() {
+  const p = logParams();
+  p.set("format", "csv");
+  location.href = `/api/logs/${ui.logs.kind}?${p}`;
+}
+
+// VPN client journal settings (Settings page).
+async function loadVpnLog() {
+  const f = $("#vpnlog-form");
+  try {
+    const s = await api("GET", "/api/logs/settings");
+    ui.logs.settings = s;
+    f.reset();
+    f.enabled.checked = s.enabled;
+    f.months.innerHTML = Array.from({ length: 12 }, (_, i) => i + 1)
+      .map((m) => `<option value="${m}">${esc(t(m === 1 ? "{n} month" : "{n} months", { n: m }))}</option>`).join("");
+    f.months.value = String(s.months);
+    const state = $("#vpnlog-state");
+    state.className = "badge " + (s.enabled ? (s.error ? "disabled" : "ok") : "");
+    state.textContent = s.enabled
+      ? (s.error ? t("error") : !s.apply_enabled ? t("on, nothing recorded in demo mode") : t("on since {d}", { d: dateFmt(s.changed_at) }))
+      : t("off");
+    $("#vpnlog-error").textContent = s.enabled && s.error ? tError(s.error) : "";
+    syncVpnLogAck();
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, true);
+  }
+}
+
+function syncVpnLogAck() {
+  const f = $("#vpnlog-form");
+  const turningOn = f.enabled.checked && !ui.logs.settings?.enabled;
+  $(".vpnlog-ack", f).classList.toggle("hidden", !turningOn);
+  f.ack.required = turningOn;
+}
+$("#vpnlog-form [name=enabled]").addEventListener("change", syncVpnLogAck);
+
+$("#vpnlog-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  $("#vpnlog-error").textContent = "";
+  setBusy(f, true);
+  try {
+    await api("PUT", "/api/logs/settings", {
+      enabled: f.enabled.checked, months: Number(f.months.value), code: f.code.value.trim(),
+    });
+    toast(t(f.enabled.checked ? "VPN client journal on" : "VPN client journal off"));
+    await loadVpnLog();
+  } catch (err) {
+    $("#vpnlog-error").textContent = tError(err.message);
+    f.code.value = "";
+  } finally {
+    setBusy(f, false);
   }
 });
 

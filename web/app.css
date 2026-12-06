@@ -475,3 +475,18 @@ body.operator .admin-only { display: none !important; }
 .iface-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .badge.role-admin { color: var(--text); }
 .badge.role-operator { color: var(--text-2); }
+
+/* Logs */
+.vpnlog-card { margin-top: 18px; }
+.vpnlog-card h3 { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.gdpr { margin: 0; }
+.gdpr ul { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.logs-tabs { margin-bottom: 14px; }
+.logs-filter { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 14px; }
+.logs-filter label { min-width: 130px; }
+.logs-filter label.grow { flex: 1; min-width: 200px; }
+.logs-table td { vertical-align: top; }
+.logs-table .when { white-space: nowrap; }
+.logs-table .detail { color: var(--muted); font-size: 12.5px; word-break: break-word; min-width: 180px; max-width: 420px; }
+.logs-empty { padding: 18px 20px; margin: 0; }
+.logs-more { display: flex; justify-content: center; margin-top: 12px; }

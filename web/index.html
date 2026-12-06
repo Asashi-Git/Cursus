@@ -89,6 +89,8 @@
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01M12 10v4"/></svg>High availability</a>
         <a href="#users" data-view="users" class="admin-only">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M15.5 4.7a3.5 3.5 0 0 1 0 6.6M18.5 14.9c1.5.8 2.5 2.4 3 5.1"/></svg>Users</a>
+        <a href="#logs" data-view="logs" class="admin-only">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h8l4 4v13H7z"/><path d="M15 3.5v4h4M10 12h6M10 15.5h6M10 19h3"/><path d="M4.5 7v13.5h1"/></svg>Logs</a>
       </nav>
       <div class="sidebar-foot">
         <span id="app-version" class="muted mono version"></span>
@@ -330,6 +332,35 @@
           <p id="settings-error" class="form-error span-2" role="alert"></p>
           <div class="span-2 right"><button class="btn btn-primary" type="submit">Save</button></div>
         </form>
+        <form id="vpnlog-form" class="card form-grid vpnlog-card">
+          <div class="span-2">
+            <h3>VPN client journal <span id="vpnlog-state" class="badge"></span></h3>
+            <p class="muted">For every interface. Records the sessions of the clients (connection, public IP, volume), the
+              connections they open (destination and port), the DNS queries in clear that cross this server and the
+              names of the HTTPS sites. Not visible: encrypted DNS (DNS over HTTPS/TLS), site names of QUIC
+              connections (HTTP/3), addresses and contents of pages.</p>
+          </div>
+          <div class="span-2 callout warn gdpr">
+            <strong>Personal data (GDPR)</strong>
+            <ul>
+              <li>This journal records the activity of identifiable people. Turn it on only for the security of the
+                network, and write this purpose and the retention time in your record of processing activities.</li>
+              <li>Inform the users of the VPN before turning it on (IT charter, internal note). In a company, consult
+                the staff representatives (CSE) first.</li>
+              <li>Administrators may use these data only to secure the network and to investigate an incident: not to
+                watch a person continuously, nor for any other purpose.</li>
+              <li>Only administrators can read it, and each consultation is recorded in the journal of web actions.</li>
+              <li>Keep it no longer than needed: the CNIL recommends 6 months to 1 year for security journals. Older
+                days are deleted automatically.</li>
+            </ul>
+          </div>
+          <label class="check span-2"><input type="checkbox" name="enabled"> Record the activity of the VPN clients</label>
+          <label class="check span-2 vpnlog-ack hidden"><input type="checkbox" name="ack"> I have read this notice and the users of the VPN are informed</label>
+          <label>Keep for<select name="months"></select></label>
+          <label>Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
+          <p id="vpnlog-error" class="form-error span-2" role="alert"></p>
+          <div class="span-2 right"><button class="btn btn-primary" type="submit">Save</button></div>
+        </form>
       </section>
 
       <!-- High availability -->
@@ -391,6 +422,39 @@
           </ol>
           <p class="muted spaced">Both servers must reach each other over HTTPS and exchange VRRP (IP protocol 112). Keep their clocks in sync (NTP).</p>
         </div>
+      </section>
+
+      <!-- Logs -->
+      <section id="view-logs" class="view hidden">
+        <header class="page-head">
+          <div><h2>Logs</h2><p class="muted" id="logs-intro">Actions in the web interface, kept 12 months.</p></div>
+          <div class="head-actions">
+            <button class="btn btn-ghost" data-action="logs-export" type="button">Export (CSV)</button>
+          </div>
+        </header>
+        <div class="range-picker logs-tabs" role="tablist" aria-label="Journal">
+          <button type="button" role="tab" data-logs="audit">Web actions</button>
+          <button type="button" role="tab" data-logs="vpn">VPN clients</button>
+        </div>
+        <div id="logs-vpn-off" class="callout warn hidden">The VPN client journal is off: only the days recorded while it was on are shown. <a href="#settings">Turn it on in Settings.</a></div>
+        <form id="logs-filter" class="card logs-filter">
+          <label>From<input type="date" name="from"></label>
+          <label>To<input type="date" name="to"></label>
+          <label><span id="logs-who-label">User</span><input name="who" list="logs-who-list" autocomplete="off"></label>
+          <label>Interface<select name="iface"></select></label>
+          <label><span id="logs-what-label">Action</span><select name="what"></select></label>
+          <label class="grow">Search<input name="q" type="search" placeholder="IP, name, domain…"></label>
+          <button class="btn btn-primary" type="submit">Search</button>
+          <datalist id="logs-who-list"></datalist>
+        </form>
+        <div class="card table-card">
+          <table class="table logs-table">
+            <thead id="logs-head"></thead>
+            <tbody id="logs-body"></tbody>
+          </table>
+          <p id="logs-empty" class="muted logs-empty hidden">No event matches these filters.</p>
+        </div>
+        <div class="logs-more"><button id="logs-more" class="btn btn-ghost hidden" data-action="logs-more" type="button">Load more</button></div>
       </section>
 
       <!-- Users -->

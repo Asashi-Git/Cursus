@@ -8,6 +8,8 @@ use crate::system::{self, ApplyReport, Sys};
 use crate::transfer;
 use crate::update::{self, UpdateInfo};
 use crate::wg;
+
+mod journal;
 use anyhow::{bail, Context, Result};
 use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State as AxState};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -53,6 +55,10 @@ pub struct App {
     pub boot: u64,
     /// Why the last update ordered by the primary failed here.
     pub update_error: std::sync::Mutex<Option<String>>,
+    /// Actions of the users, and the VPN client journal.
+    pub journal: crate::logs::Journal,
+    /// Why the packet copies of the VPN journal cannot be read.
+    pub capture_error: std::sync::Mutex<Option<String>>,
 }
 
 type Shared = Arc<App>;
@@ -153,6 +159,15 @@ pub fn router(app: Shared) -> Router {
         .route("/api/cluster/sync-now", post(cluster_sync_now))
         .route("/api/cluster/promote", post(cluster_promote))
         .route("/api/cluster/demote", post(cluster_demote))
+        .route(
+            "/api/logs/settings",
+            get(journal::get_log_settings).put(journal::put_log_settings),
+        )
+        .route("/api/logs/{kind}", get(journal::get_logs))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            journal::audit_layer,
+        ))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
 }
@@ -2646,6 +2661,7 @@ async fn push_once(app: &App) -> Result<Option<cluster::PushAck>> {
             users: st.users.clone(),
             vip: c.vip,
             vrid: c.vrid,
+            vpn_log: Some(st.vpn_log.clone()),
         };
         let seq = c.seq + 1;
         let env = cluster::seal(&c.secret, seq, state::now(), &serde_json::to_vec(&replica)?)?;
@@ -2723,6 +2739,9 @@ async fn cluster_sync(
         .collect();
     new.nets = replica.nets;
     new.users = replica.users;
+    if let Some(log) = replica.vpn_log {
+        new.vpn_log = log;
+    }
     let vip_changed = c.vip != replica.vip || c.vrid != replica.vrid;
     if let Some(cl) = new.cluster.as_mut() {
         cl.seq = env.seq;
@@ -3177,6 +3196,7 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         report = Some(r);
     }
     let metrics_path = state_path.with_file_name("metrics.json");
+    let journal_dir = state_path.with_file_name("logs");
     let app = Arc::new(App {
         state: Mutex::new(st),
         state_path,
@@ -3196,6 +3216,8 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         sync_notify: tokio::sync::Notify::new(),
         boot: rand::random::<u64>() | 1,
         update_error: std::sync::Mutex::new(None),
+        journal: crate::logs::Journal::new(journal_dir),
+        capture_error: std::sync::Mutex::new(None),
     });
     if update::checks_enabled() {
         tokio::spawn(update_checker(app.clone()));
@@ -3205,6 +3227,8 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
     }
     tokio::spawn(metrics_sampler(app.clone()));
     tokio::spawn(cluster_pusher(app.clone()));
+    tokio::spawn(journal::journal_keeper(app.clone()));
+    journal::start_capture(app.clone());
     if app.apply_enabled {
         let st = app.state.lock().await.clone();
         apply_ha(&app, &st).await;
@@ -3614,11 +3638,11 @@ mod tests {
         assert!(wg::render_client_conf(n, n.peer("bob").unwrap()).contains(":51821"));
 
         // Each interface has its own firewall objects.
-        let r0 = system::iptables_rules(&s.nets[0], "eth0");
-        let r1 = system::iptables_rules(&s.nets[1], "eth0");
+        let r0 = system::iptables_rules(&s.nets[0], "eth0", false);
+        let r1 = system::iptables_rules(&s.nets[1], "eth0", false);
         assert!(r0.iter().all(|(_, _, c, _)| c.ends_with("-wg0")));
         assert!(r1.iter().all(|(_, _, c, _)| c.ends_with("-wg1")));
-        assert!(system::nft_ruleset(&s.nets[1], "eth0").contains("table inet cursus_wg1 {"));
+        assert!(system::nft_ruleset(&s.nets[1], "eth0", false).contains("table inet cursus_wg1 {"));
     }
 
     #[test]

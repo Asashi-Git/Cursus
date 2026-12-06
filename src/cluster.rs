@@ -126,6 +126,10 @@ pub struct Replica {
     pub users: Vec<Admin>,
     pub vip: Option<Ipv4Net>,
     pub vrid: u8,
+    /// The secondary carries the VPN traffic after a failover: it journals
+    /// it the same way. Absent from primaries older than 0.17.
+    #[serde(default)]
+    pub vpn_log: Option<crate::state::VpnLog>,
 }
 
 /// Sealed message on the wire.

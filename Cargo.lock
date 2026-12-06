@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "cursus"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -358,6 +358,7 @@ dependencies = [
  "hex",
  "hmac",
  "ipnet",
+ "libc",
  "qrcode",
  "rand",
  "rcgen",

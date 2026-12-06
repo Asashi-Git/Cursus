@@ -49,6 +49,8 @@ Web interface
   Users page. In high availability, update the secondary to 0.16 or later before creating an
   operator: an older secondary refuses the configuration rather than treat operators as
   administrators.
+- Logs page for administrators, with filters (dates, user or client, interface, action, free
+  text) and CSV export (see below).
 - Sign-in in two steps (password, then code). The code can be skipped on a trusted device for
   1, 3, 6 or 24 hours; changing the password or the 2FA revokes trusted devices.
 - Argon2id password hashes, TOTP replay protection, lockout after 5 failures, short sessions,
@@ -157,6 +159,37 @@ To check a failover, turn the primary off, then on the secondary:
 `ip -4 addr show | grep 192.168.60.119` shows the virtual IP and `wg show` shows recent
 handshakes. In pfSense, *Diagnostics › ARP Table* maps the virtual IP to the MAC address of the
 secondary.
+
+## Logs
+
+The **Logs** page (administrators only) has two journals, stored as one file per day in
+`/var/lib/cursus/logs/` (mode 600).
+
+**Web actions** are always recorded and kept 12 months: sign-ins (failed ones too), changes to
+clients, interfaces, settings, users and high availability, updates, configuration downloads. Each
+line has the time, the account, its IP address, the target and the result. Passwords, codes and
+keys are never written.
+
+**VPN clients** is off by default. An administrator turns it on in *Settings › VPN client
+journal* with their 2FA code, and chooses how long to keep it (6 months by default, 1 to 12).
+It records:
+
+- sessions: connection, disconnection (duration, volume), change of public IP;
+- each connection a client opens: destination, port, protocol;
+- DNS queries in clear (UDP port 53) that cross the server, with the name asked: whatever the
+  resolver of the client, as long as the query goes through the tunnel;
+- the name of HTTPS sites, read from the start of each TLS connection.
+
+The firewall copies these packets to Cursus (NFLOG, group 4718); they are only read, never
+changed. The same event within one minute is written once with a count. Encrypted DNS (DNS over
+HTTPS or TLS), the site names of QUIC connections (HTTP/3) and the content or address of pages
+stay out of reach. In high availability the setting follows the primary; each server keeps the
+journal of the traffic it carried.
+
+This journal holds personal data. Before turning it on, inform the users of the VPN, record the
+purpose (network security) and the retention time in your record of processing activities and, in a
+company, consult the staff representatives. The CNIL recommends 6 months to 1 year for such
+journals. Each consultation of the VPN journal is itself recorded in the web actions.
 
 ## Command line
 

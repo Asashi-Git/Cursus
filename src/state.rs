@@ -144,6 +144,28 @@ impl Settings {
     }
 }
 
+/// Journal of the VPN clients: sessions, new connections, DNS queries and
+/// HTTPS site names seen crossing the server.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VpnLog {
+    pub enabled: bool,
+    /// Days are kept this many months, then deleted.
+    pub months: u8,
+    /// When it was last turned on or off (Unix time).
+    #[serde(default)]
+    pub changed_at: u64,
+}
+
+impl Default for VpnLog {
+    fn default() -> Self {
+        VpnLog {
+            enabled: false,
+            months: 6,
+            changed_at: 0,
+        }
+    }
+}
+
 /// What a web interface account may do.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -378,6 +400,9 @@ pub struct State {
     /// High availability with another Cursus server (None = standalone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<crate::cluster::Cluster>,
+    /// Journal of what VPN clients do (off unless an administrator turns it on).
+    #[serde(default)]
+    pub vpn_log: VpnLog,
     /// Key signing the "trusted device" cookies (generated on first start).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cookie_key: String,
@@ -479,6 +504,7 @@ impl State {
             users: Vec::new(),
             admin: None,
             cluster: None,
+            vpn_log: VpnLog::default(),
             cookie_key: String::new(),
             server_private_key: None,
             server_public_key: None,
