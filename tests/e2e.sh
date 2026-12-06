@@ -364,6 +364,24 @@ grep -q "Endpoint = 172.30.0.1:51821" "$WORK/bob.conf" || fail "wg1 client endpo
 BOB_PUB="$(sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p' "$WORK/bob.json")"
 wg show wg1 peers | grep -qF "$BOB_PUB" || fail "client not loaded in wg1"
 if wg show wg0 peers | grep -qF "$BOB_PUB"; then fail "wg1 client leaked into wg0"; fi
+# The same person can have a client on each interface (names are per interface).
+"${C[@]}" -f -d '{"name":"alice","interface":"wg1","mode":"full"}' "$API/api/peers" >"$WORK/alice1.json" \
+  || fail "same client name refused on another interface"
+grep -q '"interface":"wg1"' "$WORK/alice1.json" || fail "second alice not on wg1"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d '{"name":"alice","interface":"wg1","mode":"full"}' "$API/api/peers")
+[ "$code" = 400 ] || fail "same client name accepted twice on one interface ($code)"
+code=$("${C[@]}" -o /dev/null -w '%{http_code}' "$API/api/peers/alice/config")
+[ "$code" = 409 ] || fail "ambiguous client name not reported ($code)"
+"${C[@]}" -f -D "$WORK/alice1.h" "$API/api/peers/alice/config?interface=wg1" | grep -q "Endpoint = 172.30.0.1:51821" \
+  || fail "config of alice on wg1 not served"
+grep -qi 'filename="alice-wg1.conf"' "$WORK/alice1.h" || fail "two tunnels of alice would share one file name"
+ALICE1_PUB="$(sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p' "$WORK/alice1.json")"
+wg show wg1 peers | grep -qF "$ALICE1_PUB" || fail "alice of wg1 not loaded"
+"${C[@]}" -f -o /dev/null -X DELETE "$API/api/peers/alice?interface=wg1" || fail "cannot revoke alice of wg1"
+wg show wg0 peers | grep -qF "$PUB" || fail "revoking alice of wg1 removed alice of wg0"
+"${C[@]}" -f -d '{"name":"jean.dupont","interface":"wg1","mode":"full"}' "$API/api/peers" >/dev/null \
+  || fail "first.last client name refused"
+"${C[@]}" -f -o /dev/null -X DELETE "$API/api/peers/jean.dupont" || fail "cannot revoke jean.dupont"
 # Second tunnel from the same client namespace, bound to wgc2.
 wg-quick strip "$WORK/bob.conf" >"$WORK/bob.wg"
 ip -n client link add wgc2 type wireguard

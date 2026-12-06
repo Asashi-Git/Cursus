@@ -605,6 +605,7 @@ function renderClients() {
       if (p.routed_networks.length) badges.push(`<span class="badge site" title="${esc(p.routed_networks.join(", "))}">site</span>`);
       if (!p.has_private_key) badges.push(`<span class="badge key">${esc(t("device key"))}</span>`);
       const n = esc(p.name);
+      const key = esc(peerKey(p));
       const sub = [p.description ? esc(p.description) : "", p.endpoint ? esc(p.endpoint) : esc(t("no connection"))]
         .filter(Boolean).join(" · ");
       return `<tr>
@@ -615,11 +616,11 @@ function renderClients() {
         <td>${ago(p.latest_handshake)}</td>
         <td><span class="sub">↓ ${bytes(p.rx_bytes)}</span><span class="sub">↑ ${bytes(p.tx_bytes)}</span></td>
         <td class="right">
-          <button class="btn btn-ghost btn-sm" data-action="show-config" data-name="${n}">Config</button>
-          <button class="btn btn-ghost btn-sm" data-action="edit-client" data-name="${n}">${esc(t("Edit"))}</button>
-          <button class="btn btn-ghost btn-sm" data-action="toggle-client" data-name="${n}">${esc(t(p.enabled ? "Disable" : "Enable"))}</button>
-          <button class="btn btn-ghost btn-sm" data-action="rotate-client" data-name="${n}">${esc(t("Keys"))}</button>
-          <button class="btn btn-danger btn-sm" data-action="delete-client" data-name="${n}">${esc(t("Revoke"))}</button>
+          <button class="btn btn-ghost btn-sm" data-action="show-config" data-name="${key}">Config</button>
+          <button class="btn btn-ghost btn-sm" data-action="edit-client" data-name="${key}">${esc(t("Edit"))}</button>
+          <button class="btn btn-ghost btn-sm" data-action="toggle-client" data-name="${key}">${esc(t(p.enabled ? "Disable" : "Enable"))}</button>
+          <button class="btn btn-ghost btn-sm" data-action="rotate-client" data-name="${key}">${esc(t("Keys"))}</button>
+          <button class="btn btn-danger btn-sm" data-action="delete-client" data-name="${key}">${esc(t("Revoke"))}</button>
         </td></tr>`;
     })
     .join("");
@@ -654,7 +655,7 @@ $("#client-form [name=interface]").addEventListener("change", async (e) => {
 async function openClientDialog(peer) {
   const f = $("#client-form");
   f.reset();
-  ui.editing = peer?.name || null;
+  ui.editing = peer || null;
   $("#client-error").textContent = "";
   $("#client-dialog-title").textContent = peer ? t("Edit {name}", { name: peer.name }) : t("New client");
   $("#client-submit").textContent = t(peer ? "Save" : "Create");
@@ -746,7 +747,7 @@ $("#client-form").addEventListener("submit", async (e) => {
   try {
     if (ui.editing) {
       body.enabled = f.enabled.checked;
-      await api("PATCH", `/api/peers/${encodeURIComponent(ui.editing)}`, body);
+      await api("PATCH", peerPath(ui.editing), body);
       $("#client-dialog").close();
       toast(t("Client updated"));
     } else {
@@ -755,7 +756,7 @@ $("#client-form").addEventListener("submit", async (e) => {
       const p = await api("POST", "/api/peers", body);
       $("#client-dialog").close();
       toast(t("Client {name} created ({ip})", { name: p.name, ip: p.ip }));
-      showConfig(p.name);
+      showConfig(p);
     }
     refresh();
   } catch (err) {
@@ -765,21 +766,32 @@ $("#client-form").addEventListener("submit", async (e) => {
   }
 });
 
-async function showConfig(name) {
-  const base = `/api/peers/${encodeURIComponent(name)}`;
-  const peer = ui.peers.find((p) => p.name === name);
-  // A client created right now may not be in ui.peers yet: assume a server-side key.
-  const hasKey = peer ? peer.has_private_key : true;
-  $("#config-title").textContent = t("Configuration of {name}", { name });
+// A client is named within its interface: the same name may exist on
+// another interface, so the UI always says which one.
+const peerKey = (p) => `${p.interface}/${p.name}`;
+const peerByKey = (key) => ui.peers.find((p) => peerKey(p) === key);
+const peerPath = (p, sub = "") =>
+  `/api/peers/${encodeURIComponent(p.name)}${sub}?interface=${encodeURIComponent(p.interface)}`;
+const sameNameElsewhere = (p) => ui.peers.some((o) => o.name === p.name && o.interface !== p.interface);
+
+async function showConfig(p) {
+  if (!p) return;
+  const known = ui.peers.find((x) => peerKey(x) === peerKey(p));
+  // A client created right now may not be in ui.peers yet: take what the server answered.
+  const hasKey = (known || p).has_private_key !== false;
+  const twin = sameNameElsewhere(p);
+  const label = twin ? `${p.name} (${p.interface})` : p.name;
+  $("#config-title").textContent = t("Configuration of {name}", { name: label });
   $("#config-qr-box").classList.toggle("hidden", !hasKey);
   $("#config-nokey").classList.toggle("hidden", hasKey);
-  if (hasKey) $("#config-qr").src = `${base}/qr?t=${Date.now()}`;
-  $("#config-download").href = `${base}/config`;
-  $("#config-download").setAttribute("download", `${name}.conf`);
+  if (hasKey) $("#config-qr").src = `${peerPath(p, "/qr")}&t=${Date.now()}`;
+  $("#config-download").href = peerPath(p, "/config");
+  // Two tunnels of one person on one device need two names.
+  $("#config-download").setAttribute("download", `${twin ? `${p.name}-${p.interface}` : p.name}.conf`);
   $("#config-text").textContent = t("Loading…");
   $("#config-dialog").showModal();
   try {
-    $("#config-text").textContent = await api("GET", `${base}/config`);
+    $("#config-text").textContent = await api("GET", peerPath(p, "/config"));
   } catch (err) {
     $("#config-text").textContent = err.message;
   }
@@ -799,21 +811,21 @@ function confirmDialog(title, text, okLabel = t("Confirm")) {
   });
 }
 
-async function peerAction(action, name) {
-  const p = ui.peers.find((x) => x.name === name);
-  const path = `/api/peers/${encodeURIComponent(name)}`;
+async function peerAction(action, p) {
+  if (!p) return;
+  const name = sameNameElsewhere(p) ? `${p.name} (${p.interface})` : p.name;
   try {
     if (action === "toggle-client") {
-      await api("PATCH", path, { enabled: !p.enabled });
+      await api("PATCH", peerPath(p), { enabled: !p.enabled });
       toast(t(p.enabled ? "{name} disabled" : "{name} enabled", { name }));
     } else if (action === "rotate-client") {
       if (!(await confirmDialog(t("Generate new keys?"), t("The current configuration of {name} stops working right away. The new one has to be imported on the device.", { name }), t("Generate")))) return;
-      await api("POST", `${path}/rotate`);
+      await api("POST", peerPath(p, "/rotate"));
       toast(t("New keys generated"));
-      showConfig(name);
+      showConfig(p);
     } else if (action === "delete-client") {
       if (!(await confirmDialog(t("Revoke this client?"), t("{name} loses VPN access right away and its configuration is deleted.", { name }), t("Revoke")))) return;
-      await api("DELETE", path);
+      await api("DELETE", peerPath(p));
       toast(t("{name} revoked", { name }));
     }
     refresh();
@@ -1786,11 +1798,11 @@ document.addEventListener("click", (e) => {
     case "edit-role": openRoleDialog(name); break;
     case "delete-user":
     case "reset-user-totp": userAction(action, name); break;
-    case "edit-client": openClientDialog(ui.peers.find((p) => p.name === name)); break;
-    case "show-config": showConfig(name); break;
+    case "edit-client": openClientDialog(peerByKey(name)); break;
+    case "show-config": showConfig(peerByKey(name)); break;
     case "toggle-client":
     case "rotate-client":
-    case "delete-client": peerAction(action, name); break;
+    case "delete-client": peerAction(action, peerByKey(name)); break;
     case "close-dialog": el.closest("dialog").close(); break;
     case "open-update": openUpdate(); break;
     case "dismiss-update": dismissUpdate(); break;

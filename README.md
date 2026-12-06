@@ -11,6 +11,10 @@ interface takes a password and a TOTP code.
 
 Clients
 - Create, edit, disable and revoke clients; download the `.conf` or scan a QR code; regenerate keys.
+- Client names (`first.last` works) are unique per interface: the same person can have a client on
+  several interfaces. Their configuration files are then named `first.last-wg1.conf` so that both
+  tunnels can sit on one device. In the API and on the command line, `?interface=` or
+  `--interface` picks the client when its name exists on several interfaces.
 - Full or split tunnel per client, with preset networks. A full tunnel can leave the private
   networks of the client (printer, home router) outside the tunnel.
 - Split tunnel can be enforced by the server firewall, whatever the client configuration says.
@@ -103,7 +107,7 @@ masqueraded unless you turn NAT on.
 3. Point the endpoint of the clients (DNS name or port forward) to the new server. Clients keep
    their keys and IPs; if you changed the port or the endpoint, send them their new configuration.
 
-The import refuses an interface whose name, port, VPN network, server key or client names are
+The import refuses an interface whose name, port, VPN network, server key or client keys are
 already used on the target server, and checks every field as if it had been typed in the interface.
 
 ## High availability (two servers)

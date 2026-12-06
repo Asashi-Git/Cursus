@@ -245,9 +245,19 @@ enum PeerCmd {
         extra: PeerExtra,
     },
     /// Print a client configuration
-    Show { name: String },
+    Show {
+        name: String,
+        /// Interface of the client, when the name exists on several
+        #[arg(long)]
+        interface: Option<String>,
+    },
     /// Revoke a client
-    Remove { name: String },
+    Remove {
+        name: String,
+        /// Interface of the client, when the name exists on several
+        #[arg(long)]
+        interface: Option<String>,
+    },
 }
 
 fn main() {
@@ -659,19 +669,21 @@ fn peer(path: &Path, cmd: PeerCmd) -> Result<()> {
             st.save(path)?;
             eprintln!("client added; run `cursus apply` (or use the web UI) to activate it");
         }
-        PeerCmd::Show { name } => {
-            let (n, p) = st.find_peer(&name).context("client not found")?;
+        PeerCmd::Show { name, interface } => {
+            let (n, p) = st.find_peer(&name, interface.as_deref())?;
             print!("{}", wg::render_client_conf(n, p));
         }
-        PeerCmd::Remove { name } => {
-            if st.find_peer(&name).is_none() {
-                bail!("client not found");
-            }
-            for n in &mut st.nets {
+        PeerCmd::Remove { name, interface } => {
+            let iface = st
+                .find_peer(&name, interface.as_deref())?
+                .0
+                .name()
+                .to_string();
+            if let Some(n) = st.net_mut(&iface) {
                 n.peers.retain(|p| p.name != name);
             }
             st.save(path)?;
-            println!("client {name} removed; run `cursus apply` to enforce it");
+            println!("client {name} removed from {iface}; run `cursus apply` to enforce it");
         }
     }
     Ok(())

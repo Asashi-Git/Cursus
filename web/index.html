@@ -530,7 +530,7 @@
         <h3 id="client-dialog-title">New client</h3>
         <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
       </header>
-      <label>Name<input name="name" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" placeholder="asashi-laptop" required></label>
+      <label>Name<input name="name" pattern="[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,31}" maxlength="32" placeholder="first.last" required></label>
       <label class="create-only" id="client-iface-row">Interface<select name="interface"></select></label>
       <fieldset class="segmented">
         <legend>Tunnel</legend>
@@ -620,7 +620,7 @@
         <h3>New user</h3>
         <button type="button" class="btn btn-ghost btn-sm" data-action="close-dialog">✕</button>
       </header>
-      <label>Username<input name="username" pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" autocomplete="off" required></label>
+      <label>Username<input name="username" pattern="[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,31}" maxlength="32" autocomplete="off" required></label>
       <label>Password (12 characters min.)<input name="password" type="password" minlength="12" autocomplete="new-password" required></label>
       <label>Confirm<input name="confirm" type="password" minlength="12" autocomplete="new-password" required></label>
       <label>Role<select name="role">

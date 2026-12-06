@@ -562,13 +562,38 @@ impl State {
         self.nets.iter_mut().find(|n| n.name() == iface)
     }
 
-    /// Client names are unique across all interfaces.
-    pub fn find_peer(&self, name: &str) -> Option<(&Net, &Peer)> {
-        self.nets.iter().find_map(|n| n.peer(name).map(|p| (n, p)))
+    /// Client names are unique within an interface; the same person can
+    /// have a client of that name on several interfaces.
+    pub fn peers_named(&self, name: &str) -> Vec<(&Net, &Peer)> {
+        self.nets
+            .iter()
+            .filter_map(|n| n.peer(name).map(|p| (n, p)))
+            .collect()
     }
 
-    pub fn find_peer_mut(&mut self, name: &str) -> Option<&mut Peer> {
-        self.nets.iter_mut().find_map(|n| n.peer_mut(name))
+    /// The client `name`, on `iface` if given. Several interfaces holding
+    /// that name without `iface` is an error listing them.
+    pub fn find_peer(&self, name: &str, iface: Option<&str>) -> Result<(&Net, &Peer)> {
+        let found: Vec<_> = self
+            .peers_named(name)
+            .into_iter()
+            .filter(|(n, _)| iface.map_or(true, |i| n.name() == i))
+            .collect();
+        match found.as_slice() {
+            [one] => Ok(*one),
+            [] => bail!("client not found"),
+            many => bail!(
+                "several clients are named {name}: give the interface ({})",
+                many.iter()
+                    .map(|(n, _)| n.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    pub fn peer_mut_in(&mut self, iface: &str, name: &str) -> Option<&mut Peer> {
+        self.net_mut(iface).and_then(|n| n.peer_mut(name))
     }
 
     pub fn all_peers(&self) -> impl Iterator<Item = &Peer> {
@@ -624,14 +649,17 @@ impl State {
     }
 }
 
+/// Client and account names: letters, digits, '-', '_' and '.' (for
+/// first.last), not starting with a dot.
 pub fn validate_peer_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 32
+        && !name.starts_with('.')
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !ok {
-        bail!("invalid name: 1-32 characters among letters, digits, '-' and '_'");
+        bail!("invalid name: 1-32 characters among letters, digits, '-', '_' and '.'");
     }
     Ok(())
 }
@@ -901,7 +929,7 @@ mod tests {
         assert_eq!(st.nets.len(), 1);
         assert_eq!(st.nets[0].name(), "wg0");
         assert_eq!(st.nets[0].server_public_key, "PUB");
-        assert_eq!(st.find_peer("asashi").unwrap().0.name(), "wg0");
+        assert_eq!(st.find_peer("asashi", None).unwrap().0.name(), "wg0");
         st.save(&path).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("\"server_public_key\": \"PUB\",\n  \"settings\""));

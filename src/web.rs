@@ -850,7 +850,7 @@ async fn create_user(
     state::validate_peer_name(&username).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
-            "invalid username: 1-32 characters among letters, digits, '-' and '_'",
+            "invalid username: 1-32 characters among letters, digits, '-', '_' and '.'",
         )
     })?;
     auth::check_password_strength(&req.password)?;
@@ -1248,10 +1248,11 @@ async fn get_peer(
     method: Method,
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
+    Query(q): Query<IfaceQuery>,
 ) -> ApiResult<Json<PeerView>> {
     let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await.clone();
-    let (n, p) = visible_peer(&st, &c, &name)?;
+    let (n, p) = visible_peer(&st, &c, &name, q.interface.as_deref())?;
     let stats = tokio::task::block_in_place(|| system::peer_stats(&app.sys, n.name()));
     Ok(Json(peer_view(p, &n.settings, &stats)))
 }
@@ -1261,14 +1262,34 @@ fn not_found() -> ApiError {
 }
 
 /// A client of an interface the caller manages; the others look missing.
+/// The same name may exist on several interfaces: `iface` picks one, and is
+/// required when the name is ambiguous.
 fn visible_peer<'a>(
     st: &'a State,
     c: &Caller,
     name: &str,
+    iface: Option<&str>,
 ) -> ApiResult<(&'a state::Net, &'a Peer)> {
-    st.find_peer(name)
-        .filter(|(n, _)| c.manages(n.name()))
-        .ok_or_else(not_found)
+    let iface = iface.filter(|i| !i.is_empty());
+    let found: Vec<_> = st
+        .peers_named(name)
+        .into_iter()
+        .filter(|(n, _)| c.manages(n.name()) && iface.map_or(true, |i| n.name() == i))
+        .collect();
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(not_found()),
+        many => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "several clients are named {name}: give the interface ({})",
+                many.iter()
+                    .map(|(n, _)| n.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
 }
 
 /// Routes to networks behind a client change the routing table of the host:
@@ -1407,7 +1428,16 @@ pub fn apply_peer_input(st: &State, iface: &str, p: &mut Peer, input: &PeerInput
     // Same interface: addresses must differ.
     let others = || net.peers.iter().filter(|o| o.name != p.name);
     // Any interface: keys and routed networks are global to the host.
-    let everyone = || st.all_peers().filter(|o| o.name != p.name);
+    // Every client of the host but this one (names repeat across interfaces).
+    let own_name = p.name.clone();
+    let own_name = own_name.as_str();
+    let everyone = || {
+        st.nets.iter().flat_map(move |n| {
+            n.peers
+                .iter()
+                .filter(move |o| !(n.name() == iface && o.name == own_name))
+        })
+    };
     if let Some(mode) = input.mode {
         p.mode = mode;
     }
@@ -1587,9 +1617,6 @@ pub fn validate_dns(dns: &str) -> Result<String> {
 pub fn new_peer(st: &State, input: &PeerInput) -> Result<Peer> {
     let name = input.name.clone().unwrap_or_default();
     state::validate_peer_name(&name)?;
-    if st.find_peer(&name).is_some() {
-        bail!("a client named {name:?} already exists");
-    }
     let net = match input.interface.as_deref().filter(|s| !s.is_empty()) {
         Some(i) => st
             .net(i)
@@ -1599,6 +1626,10 @@ pub fn new_peer(st: &State, input: &PeerInput) -> Result<Peer> {
             .first()
             .context("no WireGuard interface configured")?,
     };
+    // Unique within the interface; the same name may exist on another one.
+    if net.peer(&name).is_some() {
+        bail!("a client named {name:?} already exists on {}", net.name());
+    }
     let kp = wg::generate_keypair();
     let mut p = Peer {
         name,
@@ -1616,9 +1647,20 @@ pub fn new_peer(st: &State, input: &PeerInput) -> Result<Peer> {
     Ok(p)
 }
 
+/// Name of the downloaded configuration (and of the tunnel on the device).
+/// When the same person has a client on several interfaces, the interface
+/// is added so that both tunnels can live on one device.
+fn conf_file_stem(st: &State, n: &state::Net, p: &Peer) -> String {
+    if st.peers_named(&p.name).len() > 1 {
+        format!("{}-{}", p.name, n.name())
+    } else {
+        p.name.clone()
+    }
+}
+
 /// Interface holding a client the caller manages.
-fn peer_iface(st: &State, c: &Caller, name: &str) -> ApiResult<String> {
-    visible_peer(st, c, name).map(|(n, _)| n.name().to_string())
+fn peer_iface(st: &State, c: &Caller, name: &str, iface: Option<&str>) -> ApiResult<String> {
+    visible_peer(st, c, name, iface).map(|(n, _)| n.name().to_string())
 }
 
 /// A secondary node only takes changes from its primary.
@@ -1710,19 +1752,21 @@ async fn update_peer(
     method: Method,
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
+    Query(q): Query<IfaceQuery>,
     Json(input): Json<PeerInput>,
 ) -> ApiResult<Json<PeerView>> {
     let c = caller(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    let iface = peer_iface(&st, &c, &name)?;
+    let iface = peer_iface(&st, &c, &name, q.interface.as_deref())?;
     let mut p = st
-        .find_peer(&name)
-        .map(|(_, p)| p.clone())
+        .net(&iface)
+        .and_then(|n| n.peer(&name))
+        .cloned()
         .ok_or_else(not_found)?;
     check_operator_input(&c, &p.routed_networks, &input)?;
     apply_peer_input(&st, &iface, &mut p, &input)?;
     let mut new = st.clone();
-    if let Some(slot) = new.find_peer_mut(&name) {
+    if let Some(slot) = new.peer_mut_in(&iface, &name) {
         *slot = p.clone();
     }
     let settings = new
@@ -1738,10 +1782,11 @@ async fn delete_peer(
     method: Method,
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
+    Query(q): Query<IfaceQuery>,
 ) -> ApiResult<StatusCode> {
     let c = caller(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    let iface = peer_iface(&st, &c, &name)?;
+    let iface = peer_iface(&st, &c, &name, q.interface.as_deref())?;
     let mut new = st.clone();
     if let Some(n) = new.net_mut(&iface) {
         n.peers.retain(|p| p.name != name);
@@ -1756,16 +1801,17 @@ async fn rotate_peer(
     method: Method,
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
+    Query(q): Query<IfaceQuery>,
 ) -> ApiResult<Json<PeerView>> {
     let c = caller(&app, &method, &headers).await?;
     let mut st = app.state.lock().await;
-    let iface = peer_iface(&st, &c, &name)?;
+    let iface = peer_iface(&st, &c, &name, q.interface.as_deref())?;
     let mut new = st.clone();
     let settings = new
         .net(&iface)
         .map(|n| n.settings.clone())
         .unwrap_or_default();
-    let p = new.find_peer_mut(&name).ok_or_else(not_found)?;
+    let p = new.peer_mut_in(&iface, &name).ok_or_else(not_found)?;
     let kp = wg::generate_keypair();
     p.private_key = kp.private;
     p.public_key = kp.public;
@@ -1782,12 +1828,16 @@ async fn peer_config(
     method: Method,
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
+    Query(q): Query<IfaceQuery>,
 ) -> ApiResult<Response> {
     let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await;
-    let (n, p) = visible_peer(&st, &c, &name)?;
+    let (n, p) = visible_peer(&st, &c, &name, q.interface.as_deref())?;
     let conf = wg::render_client_conf(n, p);
-    let disposition = format!("attachment; filename=\"{}.conf\"", p.name);
+    let disposition = format!(
+        "attachment; filename=\"{}.conf\"",
+        conf_file_stem(&st, n, p)
+    );
     Ok((
         [
             (
@@ -1806,10 +1856,11 @@ async fn peer_qr(
     method: Method,
     headers: HeaderMap,
     UrlPath(name): UrlPath<String>,
+    Query(q): Query<IfaceQuery>,
 ) -> ApiResult<Response> {
     let c = caller(&app, &method, &headers).await?;
     let st = app.state.lock().await;
-    let (n, p) = visible_peer(&st, &c, &name)?;
+    let (n, p) = visible_peer(&st, &c, &name, q.interface.as_deref())?;
     if !p.has_private_key() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -2343,8 +2394,8 @@ pub fn import_net(st: &State, src: &state::Net, o: &ImportOptions) -> Result<sta
     for p in &src.peers {
         let ctx = || format!("client {:?}", p.name);
         state::validate_peer_name(&p.name)?;
-        if probe.find_peer(&p.name).is_some() {
-            bail!("a client named {:?} already exists on this server", p.name);
+        if probe.net(&name).is_some_and(|n| n.peer(&p.name).is_some()) {
+            bail!("a client named {:?} appears twice in the file", p.name);
         }
         if !p.private_key.is_empty()
             && wg::public_from_private(&p.private_key).ok().as_deref() != Some(p.public_key.trim())
@@ -3541,13 +3592,13 @@ mod tests {
             ..Default::default()
         });
         let op = operator(&["wg1"]);
-        assert!(visible_peer(&st, &op, "alice").is_err());
-        assert_eq!(peer_iface(&st, &op, "bob").unwrap(), "wg1");
+        assert!(visible_peer(&st, &op, "alice", None).is_err());
+        assert_eq!(peer_iface(&st, &op, "bob", None).unwrap(), "wg1");
         let admin = Caller {
             admin: true,
             ..operator(&[])
         };
-        assert_eq!(peer_iface(&st, &admin, "alice").unwrap(), "wg0");
+        assert_eq!(peer_iface(&st, &admin, "alice", None).unwrap(), "wg0");
     }
 
     #[test]
@@ -3771,14 +3822,56 @@ mod tests {
         .unwrap();
         assert_eq!(b.ip.to_string(), "10.1.0.2");
         s.nets[1].peers.push(b);
-        assert!(new_peer(
+        // The same person can have a client on each interface...
+        let alice1 = new_peer(
             &s,
             &PeerInput {
                 interface: Some("wg1".into()),
                 ..named("alice")
-            }
+            },
         )
-        .is_err());
+        .unwrap();
+        s.nets[1].peers.push(alice1);
+        // ...but a name only once per interface.
+        let twice = new_peer(
+            &s,
+            &PeerInput {
+                interface: Some("wg1".into()),
+                ..named("alice")
+            },
+        );
+        assert!(twice
+            .unwrap_err()
+            .to_string()
+            .contains("already exists on wg1"));
+        // Without an interface, the name must say which client is meant.
+        let admin = Caller {
+            username: "a".into(),
+            admin: true,
+            interfaces: Vec::new(),
+        };
+        let err = visible_peer(&s, &admin, "alice", None).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("wg0, wg1"), "{}", err.1);
+        assert_eq!(
+            visible_peer(&s, &admin, "alice", Some("wg1"))
+                .unwrap()
+                .0
+                .name(),
+            "wg1"
+        );
+        assert_eq!(
+            conf_file_stem(&s, &s.nets[1], s.nets[1].peer("alice").unwrap()),
+            "alice-wg1"
+        );
+        assert_eq!(
+            conf_file_stem(&s, &s.nets[1], s.nets[1].peer("bob").unwrap()),
+            "bob"
+        );
+        assert!(s.find_peer("alice", None).is_err());
+        s.nets[1].peers.retain(|p| p.name != "alice");
+        state::validate_peer_name("jean.dupont").unwrap();
+        assert!(state::validate_peer_name(".hidden").is_err());
         assert!(new_peer(
             &s,
             &PeerInput {
@@ -3787,7 +3880,7 @@ mod tests {
             }
         )
         .is_err());
-        let (n, _) = s.find_peer("bob").unwrap();
+        let (n, _) = s.find_peer("bob", None).unwrap();
         assert!(wg::render_client_conf(n, n.peer("bob").unwrap())
             .contains(&format!("PublicKey = {}", s.nets[1].server_public_key)));
         assert!(wg::render_client_conf(n, n.peer("bob").unwrap()).contains(":51821"));

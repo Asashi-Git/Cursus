@@ -559,8 +559,8 @@ const FR = {
   "only an administrator can route networks to a client": "Seul un administrateur peut router des réseaux vers un client",
   "cannot delete the last interface": "Impossible de supprimer la dernière interface",
   "ask another user, or use `cursus reset-admin` on the server": "Demandez à un autre utilisateur, ou utilisez `cursus reset-admin` sur le serveur",
-  "invalid username: 1-32 characters among letters, digits, '-' and '_'": "Nom d'utilisateur invalide : 1 à 32 caractères parmi lettres, chiffres, « - » et « _ »",
-  "invalid name: 1-32 characters among letters, digits, '-' and '_'": "Nom invalide : 1 à 32 caractères parmi lettres, chiffres, « - » et « _ »",
+  "invalid username: 1-32 characters among letters, digits, '-', '_' and '.'": "Nom d'utilisateur invalide : 1 à 32 caractères parmi lettres, chiffres, « - », « _ » et « . »",
+  "invalid name: 1-32 characters among letters, digits, '-', '_' and '.'": "Nom invalide : 1 à 32 caractères parmi lettres, chiffres, « - », « _ » et « . »",
   "invalid interface name: a lowercase letter then letters/digits, 12 max (e.g. wg1)": "Nom d'interface invalide : une lettre minuscule puis lettres/chiffres, 12 au maximum (ex. wg1)",
   "invalid interface name": "Nom d'interface invalide",
   "invalid endpoint": "Point d'accès invalide",
@@ -604,7 +604,10 @@ const FR = {
 // Server messages carrying values.
 const FR_PATTERNS = [
   [/^too many attempts, retry in (\d+)s$/, "Trop de tentatives, réessayez dans $1 s"],
+  [/^a client named "(.+)" already exists on (\S+)$/, "Un client nommé « $1 » existe déjà sur $2"],
   [/^a client named "(.+)" already exists( on this server)?$/, "Un client nommé « $1 » existe déjà"],
+  [/^a client named "(.+)" appears twice in the file$/, "Le client « $1 » apparaît deux fois dans le fichier"],
+  [/^several clients are named (\S+): give the interface \((.+)\)$/, "Plusieurs clients s'appellent $1 : précisez l'interface ($2)"],
   [/^user "(.+)" already exists$/, "L'utilisateur « $1 » existe déjà"],
   [/^interface (\S+) already exists on this server: choose another name$/, "L'interface $1 existe déjà sur ce serveur : choisissez un autre nom"],
   [/^interface (\S+) already exists$/, "L'interface $1 existe déjà"],

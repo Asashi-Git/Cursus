@@ -191,6 +191,23 @@ pub(super) async fn audit_layer(
         "target": target,
         "ok": status.is_success(),
     });
+    // Interface of the client (the same client name can exist on several).
+    if action.starts_with("client.") {
+        let iface = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("interface="))
+            .map(String::from)
+            .filter(|i| !i.is_empty())
+            .or_else(|| answer["interface"].as_str().map(String::from))
+            .or_else(|| {
+                detail
+                    .as_ref()
+                    .and_then(|d| d["interface"].as_str().map(String::from))
+            });
+        if let Some(i) = iface {
+            e["iface"] = i.into();
+        }
+    }
     if !status.is_success() {
         e["error"] = answer["error"]
             .as_str()
