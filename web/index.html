@@ -67,6 +67,37 @@
       <button class="btn btn-primary btn-block" type="submit">Verify</button>
       <button class="btn btn-ghost btn-block" type="button" data-action="login-back">Back</button>
     </form>
+
+    <!-- First sign-in: own password and/or own 2FA -->
+    <form id="first-form" class="login-card hidden" autocomplete="off">
+      <div class="brand brand-lg">
+        <img src="/logo.svg" alt="" width="40" height="40">
+        <div>
+          <h1>First sign-in</h1>
+          <p class="muted" id="first-welcome"></p>
+        </div>
+      </div>
+      <div class="first-totp">
+        <p class="first-step">Install an authenticator app (Aegis, Google Authenticator, Microsoft Authenticator…) and scan this QR code:</p>
+        <div class="qr first-qr"><img id="first-qr" alt="Authentication QR code"></div>
+        <p class="muted">Or type this key by hand: <code id="first-secret" class="mono"></code>
+          <button class="btn btn-ghost btn-xs" data-action="copy" data-copy-from="first-secret" type="button">Copy</button></p>
+      </div>
+      <div class="first-password">
+        <p class="first-step">Your administrator gave you a temporary password: choose your own.</p>
+        <label>New password (12 characters min.)
+          <input name="new_password" type="password" minlength="12" autocomplete="new-password"></label>
+        <label>Confirm
+          <input name="confirm" type="password" minlength="12" autocomplete="new-password"></label>
+      </div>
+      <label><span id="first-code-label">Authentication code</span>
+        <input name="code" class="otp" inputmode="numeric" autocomplete="one-time-code"
+               pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
+      </label>
+      <p id="first-error" class="form-error" role="alert"></p>
+      <button class="btn btn-primary btn-block" type="submit">Finish and sign in</button>
+      <button class="btn btn-ghost btn-block" type="button" data-action="login-back">Back</button>
+    </form>
   </main>
 
   <!-- Application -->
@@ -599,6 +630,11 @@
       <fieldset class="role-ifaces hidden">
         <legend>Interfaces managed</legend>
         <div class="iface-checks"></div>
+      </fieldset>
+      <fieldset class="first-options">
+        <legend>First sign-in</legend>
+        <label class="check"><input type="checkbox" name="temporary_password" checked> Temporary password: the user chooses their own at the first sign-in</label>
+        <label class="check"><input type="checkbox" name="self_2fa" checked> The user sets up the 2FA at the first sign-in (no QR code shown here)</label>
       </fieldset>
       <label>Your authentication code<input name="code" class="otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>
       <p id="user-error" class="form-error" role="alert"></p>

@@ -116,6 +116,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/health", get(health))
         .route("/api/login", post(login))
         .route("/api/login/totp", post(login_totp))
+        .route("/api/login/first", post(login_first))
         .route("/api/login/forget-device", post(forget_device))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
@@ -475,6 +476,22 @@ async fn login(
             "invalid username or password",
         ));
     };
+    // First sign-in: own password and/or own 2FA before any session (no
+    // shortcut: neither the one-step login nor a trusted device).
+    if user.first_login() {
+        let challenge = app.sessions.lock().await.create_pending(&user.username, ip);
+        let mut body = json!({
+            "first_login": true,
+            "challenge": challenge,
+            "username": user.username,
+            "change_password": user.must_change_password,
+            "setup_totp": user.totp_pending,
+        });
+        if user.totp_pending {
+            body["enrollment"] = totp_enrollment(&user.username, &user.totp_secret);
+        }
+        return Ok(Json(body).into_response());
+    }
     // One-step login (code given with the password): CLI, scripts, tests.
     if let Some(code) = req.code.as_deref().filter(|c| !c.trim().is_empty()) {
         return verify_code_and_open(&app, ip, &user, code, remember).await;
@@ -555,6 +572,116 @@ async fn login_totp(
     Ok(res)
 }
 
+#[derive(Deserialize)]
+struct FirstLoginReq {
+    challenge: String,
+    /// Code of the authenticator app (just registered, or the usual one).
+    code: String,
+    /// Required when the password was temporary.
+    #[serde(default)]
+    new_password: Option<String>,
+}
+
+/// Step 2 of a first sign-in: the user's own password and/or the first code
+/// of the authenticator app they just registered, then a session.
+async fn login_first(
+    AxState(app): AxState<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<FirstLoginReq>,
+) -> ApiResult<Response> {
+    require_cursus_header(&headers)?;
+    let ip: IpAddr = addr.ip();
+    check_lockout(&app, ip).await?;
+    let expired = || {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "login expired: enter your password again",
+        )
+    };
+    let username = app
+        .sessions
+        .lock()
+        .await
+        .pending_user(&req.challenge, ip)
+        .ok_or_else(expired)?;
+    let user = app
+        .state
+        .lock()
+        .await
+        .user(&username)
+        .cloned()
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "account no longer exists"))?;
+    if !user.first_login() {
+        return Err(expired());
+    }
+    ensure_writable(&*app.state.lock().await)?;
+    let new_hash = match (user.must_change_password, req.new_password) {
+        (false, _) => None,
+        (true, None) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "choose your own password",
+            ))
+        }
+        (true, Some(pw)) => {
+            auth::check_password_strength(&pw)?;
+            let (old, pw2) = (user.password_hash.clone(), pw.clone());
+            let same = tokio::task::spawn_blocking(move || auth::verify_password(&pw2, &old))
+                .await
+                .unwrap_or(false);
+            if same {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "choose a password different from the temporary one",
+                ));
+            }
+            Some(
+                tokio::task::spawn_blocking(move || auth::hash_password(&pw))
+                    .await
+                    .map_err(|e| {
+                        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                    })??,
+            )
+        }
+    };
+    // The code proves the authenticator app holds the secret.
+    let step = auth::verify_totp(&user.totp_secret, &req.code, state::now());
+    let accepted = {
+        let mut sessions = app.sessions.lock().await;
+        let ok = step.is_some_and(|s| sessions.accept_totp_step(&user.username, s));
+        if !ok {
+            sessions.record_failure(ip);
+        }
+        ok
+    };
+    if !accepted {
+        tracing::warn!(%ip, %username, "failed first sign-in (2FA code)");
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "wrong or already used authentication code",
+        ));
+    }
+    {
+        let mut st = app.state.lock().await;
+        let mut new = st.clone();
+        let u = new
+            .user_mut(&username)
+            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "account no longer exists"))?;
+        if let Some(h) = new_hash {
+            u.password_hash = h;
+        }
+        u.must_change_password = false;
+        u.totp_pending = false;
+        new.save(&app.state_path)?;
+        *st = new;
+    }
+    app.sync_notify.notify_one();
+    app.sessions.lock().await.finish_pending(&req.challenge);
+    tracing::info!(%ip, %username, "first sign-in completed");
+    open_session(&app, ip, &username, None).await
+}
+
 /// Stop trusting this device: the next login asks for the 2FA code again.
 async fn forget_device(AxState(app): AxState<Shared>) -> Response {
     let mut res = StatusCode::NO_CONTENT.into_response();
@@ -617,6 +744,7 @@ async fn change_password(
     let mut new = st.clone();
     if let Some(u) = new.user_mut(&username) {
         u.password_hash = auth::hash_password(&req.new)?;
+        u.must_change_password = false;
     }
     new.save(&app.state_path)?;
     *st = new;
@@ -634,6 +762,8 @@ struct UserView {
     you: bool,
     role: state::Role,
     interfaces: Vec<String>,
+    /// Has not signed in yet to choose a password or set up the 2FA.
+    first_login: bool,
 }
 
 /// Secret to show once so the user can register it in an authenticator app.
@@ -665,6 +795,7 @@ async fn list_users(
                 you: u.username == me,
                 role: u.role,
                 interfaces: u.interfaces.clone(),
+                first_login: u.first_login(),
             })
             .collect(),
     ))
@@ -680,6 +811,13 @@ struct NewUserReq {
     /// Interfaces of an operator.
     #[serde(default)]
     interfaces: Vec<String>,
+    /// The user replaces this password at the first sign-in.
+    #[serde(default)]
+    temporary_password: bool,
+    /// The user registers the 2FA at the first sign-in (the QR code is not
+    /// shown to the administrator).
+    #[serde(default)]
+    self_2fa: bool,
     /// TOTP code of the user performing the action.
     code: String,
 }
@@ -742,15 +880,20 @@ async fn create_user(
         created_at: state::now(),
         role: req.role,
         interfaces,
+        must_change_password: req.temporary_password,
+        totp_pending: req.self_2fa,
     });
     new.save(&app.state_path)?;
     *st = new;
     app.sync_notify.notify_one();
     tracing::info!(by = %me, %username, role = ?req.role, "user created");
-    Ok((
-        StatusCode::CREATED,
-        Json(totp_enrollment(&username, &secret)),
-    ))
+    // With self-enrollment the secret is shown to the user only.
+    let body = if req.self_2fa {
+        json!({ "username": username, "self_2fa": true })
+    } else {
+        totp_enrollment(&username, &secret)
+    };
+    Ok((StatusCode::CREATED, Json(body)))
 }
 
 #[derive(Deserialize)]
@@ -799,6 +942,7 @@ async fn update_user(
         you: false,
         role: u.role,
         interfaces: u.interfaces.clone(),
+        first_login: u.first_login(),
     };
     if new.admin_count() == 0 {
         return Err(ApiError::new(
@@ -880,7 +1024,10 @@ async fn reset_user_totp(
     let mut st = app.state.lock().await;
     let mut new = st.clone();
     match new.user_mut(&username) {
-        Some(u) => u.totp_secret = secret.clone(),
+        Some(u) => {
+            u.totp_secret = secret.clone();
+            u.totp_pending = false;
+        }
         None => return Err(ApiError::new(StatusCode::NOT_FOUND, "user not found")),
     }
     new.save(&app.state_path)?;
@@ -3431,6 +3578,8 @@ mod tests {
             created_at: 0,
             role: state::Role::Admin,
             interfaces: Vec::new(),
+            must_change_password: false,
+            totp_pending: false,
         });
         assert_eq!(replica_format(&st), 3);
         st.users[0].role = state::Role::Operator;

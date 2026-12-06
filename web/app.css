@@ -500,3 +500,11 @@ body.operator .admin-only { display: none !important; }
 .combo-list mark { background: none; color: inherit; font-weight: 650; text-decoration: underline; text-underline-offset: 2px; }
 .combo-hint { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .combo-list .combo-empty { color: var(--muted); cursor: default; font-size: 12.5px; white-space: normal; }
+
+/* First sign-in */
+.first-step { color: var(--text); font-size: 13.5px; margin: 0 0 10px; }
+.first-totp, .first-password { display: flex; flex-direction: column; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+.first-qr { width: 200px; align-self: center; }
+.first-totp code { word-break: break-all; }
+.first-options { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.first-options legend { color: var(--muted); font-size: 13px; font-weight: 500; padding: 0; margin-bottom: 8px; }

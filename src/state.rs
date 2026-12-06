@@ -192,11 +192,24 @@ pub struct Admin {
     /// Interfaces an operator manages (unused for administrators).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interfaces: Vec<String>,
+    /// Temporary password set by an administrator: the user chooses their
+    /// own at the first sign-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub must_change_password: bool,
+    /// The TOTP secret was never shown: the user registers it in their
+    /// authenticator app at the first sign-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub totp_pending: bool,
 }
 
 impl Admin {
     pub fn is_admin(&self) -> bool {
         self.role == Role::Admin
+    }
+
+    /// Something to set up before the first session.
+    pub fn first_login(&self) -> bool {
+        self.must_change_password || self.totp_pending
     }
 }
 
@@ -724,10 +737,17 @@ mod tests {
             r#"{"username":"a","password_hash":"h","totp_secret":"s","created_at":1}"#,
         )
         .unwrap();
-        assert!(u.is_admin() && u.interfaces.is_empty());
+        assert!(u.is_admin() && u.interfaces.is_empty() && !u.first_login());
         let json = serde_json::to_value(&u).unwrap();
         assert_eq!(json["role"], "admin");
         assert!(json.get("interfaces").is_none());
+        assert!(json.get("must_change_password").is_none() && json.get("totp_pending").is_none());
+        let fresh = Admin {
+            totp_pending: true,
+            ..u
+        };
+        assert!(fresh.first_login());
+        assert_eq!(serde_json::to_value(&fresh).unwrap()["totp_pending"], true);
     }
 
     #[test]
@@ -748,6 +768,8 @@ mod tests {
             created_at: 0,
             role: Role::Operator,
             interfaces: vec!["wg0".into(), "wg1".into()],
+            must_change_password: false,
+            totp_pending: false,
         });
         assert_eq!(st.admin_count(), 0);
         st.rename_assignments("wg1", "office");

@@ -472,6 +472,37 @@ code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PATCH -d "{\"role\":\"operato
   || fail "demotion refused"
 expect 403 GET /api/users
 
+step "First sign-in: the user chooses a password and registers the 2FA"
+"${C[@]}" -f -d "{\"username\":\"dave\",\"password\":\"temporary-pass-123\",\"temporary_password\":true,\"self_2fa\":true,\"code\":\"$(totp)\"}" \
+  "$API/api/users" >"$WORK/dave.json" || fail "user creation with first sign-in failed"
+grep -q '"self_2fa":true' "$WORK/dave.json" || fail "unexpected answer: $(cat "$WORK/dave.json")"
+if grep -q totp_secret "$WORK/dave.json"; then fail "the 2FA secret was shown to the administrator"; fi
+D=(curl -sk -b "$WORK/davejar" -c "$WORK/davejar" -H 'X-Cursus: 1' -H 'Content-Type: application/json')
+r="$("${D[@]}" -d '{"username":"dave","password":"temporary-pass-123"}' "$API/api/login")"
+grep -q '"first_login":true' <<<"$r" || fail "no first sign-in step: $r"
+grep -q '"change_password":true' <<<"$r" && grep -q '"setup_totp":true' <<<"$r" || fail "first sign-in steps missing: $r"
+DAVE_SECRET="$(sed -n 's/.*"totp_secret":"\([A-Z0-9]*\)".*/\1/p' <<<"$r")"
+CH="$(sed -n 's/.*"challenge":"\([^"]*\)".*/\1/p' <<<"$r")"
+[ -n "$DAVE_SECRET" ] && [ -n "$CH" ] || fail "no secret or challenge for the first sign-in"
+# No shortcut: a code with the password still leads to the first sign-in.
+r2="$("${D[@]}" -d "{\"username\":\"dave\",\"password\":\"temporary-pass-123\",\"code\":\"$(oathtool --totp -b "$DAVE_SECRET")\"}" "$API/api/login")"
+grep -q '"first_login":true' <<<"$r2" || fail "one-step login skipped the first sign-in: $r2"
+code=$("${D[@]}" -o /dev/null -w '%{http_code}' "$API/api/peers")
+[ "$code" = 401 ] || fail "session before the first sign-in was finished ($code)"
+first() { "${D[@]}" -o "$WORK/first.out" -w '%{http_code}' -d "{\"challenge\":\"$CH\",\"code\":\"$1\"${2:+,\"new_password\":\"$2\"}}" "$API/api/login/first"; }
+[ "$(first "$(oathtool --totp -b "$DAVE_SECRET")")" = 400 ] || fail "temporary password kept: $(cat "$WORK/first.out")"
+[ "$(first "$(oathtool --totp -b "$DAVE_SECRET")" temporary-pass-123)" = 400 ] || fail "same password accepted again"
+[ "$(first 000000 dave-own-password-1)" = 401 ] || fail "wrong first code accepted"
+[ "$(first "$(oathtool --totp -b "$DAVE_SECRET")" dave-own-password-1)" = 200 ] || fail "first sign-in refused: $(cat "$WORK/first.out")"
+"${D[@]}" -f "$API/api/me" | grep -q '"username":"dave"' || fail "no session after the first sign-in"
+code=$("${D[@]}" -o /dev/null -w '%{http_code}' -d '{"username":"dave","password":"temporary-pass-123"}' "$API/api/login")
+[ "$code" = 401 ] || fail "temporary password still accepted ($code)"
+"${D[@]}" -d '{"username":"dave","password":"dave-own-password-1"}' "$API/api/login" | grep -q '"totp_required":true' \
+  || fail "own password refused, or the first sign-in came back"
+"${C[@]}" -f "$API/api/users" | grep -q '"first_login":true' && fail "dave still marked as first sign-in pending"
+"${C[@]}" -f "$API/api/logs/audit?who=dave&what=login" | grep -q '"ok":true' || fail "first sign-in not journaled"
+"${C[@]}" -f -o /dev/null -X DELETE -d "{\"code\":\"$(totp)\"}" "$API/api/users/dave" || fail "cannot delete dave"
+
 step "Rename an interface: wg1 becomes wglab, its client keeps working"
 code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PATCH -d '{"name":"wglab","code":"000000"}' "$API/api/interfaces/wg1")
 [ "$code" = 403 ] || fail "rename without the right 2FA code ($code)"

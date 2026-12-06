@@ -49,6 +49,8 @@ Web interface
   Users page. In high availability, update the secondary to 0.16 or later before creating an
   operator: an older secondary refuses the configuration rather than treat operators as
   administrators.
+- New users can get a temporary password, replaced by their own at the first sign-in, and set up
+  their 2FA themselves at that first sign-in (the QR code is then never shown to the administrator).
 - Logs page for administrators, with filters (dates, user or client, interface, action, free
   text) and CSV export (see below).
 - Sign-in in two steps (password, then code). The code can be skipped on a trusted device for

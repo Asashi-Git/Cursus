@@ -497,6 +497,8 @@ fn create_admin(username: &str, password_stdin: bool) -> Result<Admin> {
         created_at: state::now(),
         role: state::Role::Admin,
         interfaces: Vec::new(),
+        must_change_password: false,
+        totp_pending: false,
     })
 }
 

@@ -16,7 +16,7 @@ pub(super) fn classify(method: &Method, path: &str) -> Option<(&'static str, Str
     let m = method.as_str();
     let target = |i: usize| seg.get(i).map(|s| s.to_string()).unwrap_or_default();
     let a = match (m, seg.as_slice()) {
-        ("POST", ["api", "login"]) | ("POST", ["api", "login", "totp"]) => "login",
+        ("POST", ["api", "login"]) | ("POST", ["api", "login", "totp" | "first"]) => "login",
         ("POST", ["api", "logout"]) => "logout",
         ("POST", ["api", "account", "password"]) => "account.password",
         ("POST", ["api", "users"]) => "user.create",
@@ -53,7 +53,7 @@ pub(super) fn classify(method: &Method, path: &str) -> Option<(&'static str, Str
 }
 
 /// Request fields never written to the journal.
-const SECRET_FIELDS: [&str; 11] = [
+const SECRET_FIELDS: [&str; 12] = [
     "password",
     "current",
     "new",
@@ -65,6 +65,7 @@ const SECRET_FIELDS: [&str; 11] = [
     "challenge",
     "totp_secret",
     "private_key",
+    "new_password",
 ];
 
 /// The submitted fields worth keeping: secrets and empty values dropped,
@@ -163,7 +164,7 @@ pub(super) async fn audit_layer(
     };
     if action == "login" {
         // The password step that asks for a code is not a sign-in yet.
-        if answer["totp_required"] == true {
+        if answer["totp_required"] == true || answer["first_login"] == true {
             return res;
         }
         user = answer["username"].as_str().map(String::from).or_else(|| {

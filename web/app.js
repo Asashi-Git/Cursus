@@ -106,9 +106,72 @@ let loginChallenge = null;
 function showLoginStep(step) {
   $("#login-form").classList.toggle("hidden", step !== "password");
   $("#totp-form").classList.toggle("hidden", step !== "code");
+  $("#first-form").classList.toggle("hidden", step !== "first");
   if (step === "code") $("#totp-form [name=code]").focus();
+  else if (step === "first") $("#first-form input:not([type=hidden])")?.focus();
   else $("#login-form [name=password]").focus();
+  if (step !== "first") {
+    // Never leave the 2FA secret of a first sign-in in the page.
+    $("#first-qr").removeAttribute("src");
+    $("#first-secret").textContent = "";
+  }
 }
+
+/** First sign-in: show what the user still has to set up. */
+function showFirstLogin(r) {
+  const f = $("#first-form");
+  f.reset();
+  $("#first-error").textContent = "";
+  $("#first-welcome").textContent = t("Welcome {name}. Finish setting up your account.", { name: r.username });
+  $(".first-totp", f).classList.toggle("hidden", !r.setup_totp);
+  $(".first-password", f).classList.toggle("hidden", !r.change_password);
+  f.new_password.required = r.change_password;
+  f.confirm.required = r.change_password;
+  if (r.setup_totp && r.enrollment) {
+    $("#first-secret").textContent = r.enrollment.totp_secret;
+    // SVG from our own server, shown through a data: URL (no innerHTML).
+    $("#first-qr").src = "data:image/svg+xml;base64," + btoa(r.enrollment.qr_svg);
+  }
+  $("#first-code-label").textContent = t(r.setup_totp
+    ? "Code shown by the app after the scan"
+    : "Authentication code");
+  showLoginStep("first");
+  (r.change_password ? f.new_password : f.code).focus();
+}
+
+$("#first-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  $("#first-error").textContent = "";
+  if (f.new_password.required && f.new_password.value !== f.confirm.value) {
+    $("#first-error").textContent = t("The passwords do not match.");
+    return;
+  }
+  setBusy(f, true);
+  try {
+    const r = await api("POST", "/api/login/first", {
+      challenge: loginChallenge,
+      code: f.code.value.trim(),
+      new_password: f.new_password.required ? f.new_password.value : null,
+    });
+    loginChallenge = null;
+    $("#login-form").reset();
+    f.reset();
+    $("#first-qr").removeAttribute("src");
+    $("#first-secret").textContent = "";
+    showLoginStep("password");
+    await showApp(r.username);
+  } catch (err) {
+    $("#first-error").textContent = err.message;
+    f.code.value = "";
+    if (err.status === 401 && /expired|expir/i.test(err.message)) {
+      showLoginStep("password");
+      $("#login-error").textContent = t("Sign-in expired: enter your password again.");
+    }
+  } finally {
+    setBusy(f, false);
+  }
+});
 
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -118,7 +181,10 @@ $("#login-form").addEventListener("submit", async (e) => {
   try {
     const username = f.username.value.trim();
     const r = await api("POST", "/api/login", { username, password: f.password.value });
-    if (r.totp_required) {
+    if (r.first_login) {
+      loginChallenge = r.challenge;
+      showFirstLogin(r);
+    } else if (r.totp_required) {
       loginChallenge = r.challenge;
       $("#totp-user").textContent = username;
       $("#totp-form").reset();
@@ -232,7 +298,7 @@ async function loadUsers() {
           : `<span class="badge role-operator">${esc(t("Operator"))}</span>
              ${u.interfaces.map((i) => `<span class="iface-tag">${esc(i)}</span>`).join(" ") || `<span class="muted">${esc(t("no interface"))}</span>`}`;
         return `<tr>
-          <td><div class="client-name"><span class="dot on"></span>${n}${u.you ? ` <span class="badge full">${esc(t("you"))}</span>` : ""}</div></td>
+          <td><div class="client-name"><span class="dot ${u.first_login ? "" : "on"}"></span>${n}${u.you ? ` <span class="badge full">${esc(t("you"))}</span>` : ""}${u.first_login ? ` <span class="badge new">${esc(t("first sign-in pending"))}</span>` : ""}</div></td>
           <td>${role}</td>
           <td>${u.created_at ? ago(u.created_at) : "–"}</td>
           <td class="right">${actions}</td></tr>`;
@@ -322,11 +388,17 @@ $("#user-form").addEventListener("submit", async (e) => {
       username: f.username.value.trim(),
       password: f.password.value,
       ...roleBody(f),
+      temporary_password: f.temporary_password.checked,
+      self_2fa: f.self_2fa.checked,
       code: f.code.value.trim(),
     });
     $("#user-dialog").close();
-    toast(t("User {name} created", { name: enrollment.username }));
-    showEnrollment(enrollment, t("New user: {name}", { name: enrollment.username }));
+    if (enrollment.self_2fa) {
+      toast(t("User {name} created: they set up the 2FA at the first sign-in", { name: enrollment.username }));
+    } else {
+      toast(t("User {name} created", { name: enrollment.username }));
+      showEnrollment(enrollment, t("New user: {name}", { name: enrollment.username }));
+    }
     loadUsers();
   } catch (err) {
     $("#user-error").textContent = err.message;
