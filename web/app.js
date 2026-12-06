@@ -532,7 +532,13 @@ function renderDashboard() {
   $("#st-warnings").innerHTML = warnings.map((w) => `<div class="callout warn">⚠ ${esc(w)}</div>`).join("");
 
   const lan = `<span class="mono">${esc(s.lan_ip || "?")}</span>`;
-  const cidr = `<span class="mono">${esc(s.vpn_cidr)}</span>`;
+  // Every VPN network shown (one per interface), and the gateway the router
+  // must use: the virtual IP in high availability, else the server.
+  const nets = ifs.length ? ifs.map((i) => i.vpn_cidr) : [s.vpn_cidr];
+  const cidr = nets.map((n) => `<span class="mono">${esc(n)}</span>`).join(", ");
+  const gw = s.gateway || s.lan_ip;
+  const vip = !!s.cluster_role && gw !== s.lan_ip;
+  const gwText = `<span class="mono">${esc(gw || t("LAN IP of the server"))}</span>`;
   $("#routing-explain").innerHTML = s.nat
     ? `<p>${t("<strong>NAT</strong> mode: clients go out with the IP of the server ({lan}). Your firewall rules cannot tell clients apart.", { lan })}</p>
        <p class="muted spaced">${esc(t("Turn NAT off in the settings to keep the IP of each client."))}</p>`
@@ -543,9 +549,15 @@ function renderDashboard() {
          <code>${ifs.map((i) => esc(i.route_hint)).join("<br>")}</code>
        </div>
        <ol class="steps">
-         <li>${t("pfSense: <em>System › Routing › Gateways</em>, add a gateway {ip}.", { ip: `<span class="mono">${esc(s.lan_ip || t("LAN IP of the server"))}</span>` })}</li>
-         <li>${t("<em>System › Routing › Static Routes</em>: network {cidr} through that gateway.", { cidr })}</li>
-         <li>${esc(t("For Internet access in full tunnel, the automatic outbound NAT of pfSense covers this network."))}</li>
+         <li>${vip
+           ? t("pfSense: <em>System › Routing › Gateways</em>, add a gateway {ip} (the virtual IP: do not create it in pfSense).", { ip: gwText })
+           : t("pfSense: <em>System › Routing › Gateways</em>, add a gateway {ip}.", { ip: gwText })}</li>
+         <li>${t(nets.length > 1
+           ? "<em>System › Routing › Static Routes</em>: networks {cidr} through that gateway."
+           : "<em>System › Routing › Static Routes</em>: network {cidr} through that gateway.", { cidr })}</li>
+         <li>${esc(t(nets.length > 1
+           ? "For Internet access in full tunnel, the automatic outbound NAT of pfSense covers these networks."
+           : "For Internet access in full tunnel, the automatic outbound NAT of pfSense covers this network."))}</li>
        </ol>`;
   if (s.ipv6) {
     $("#routing-explain").insertAdjacentHTML("beforeend", s.nat6

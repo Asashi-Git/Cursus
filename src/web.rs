@@ -1188,6 +1188,9 @@ async fn status(
         "warnings": if c.admin { report.map(|r| r.warnings).unwrap_or_default() } else { Vec::new() },
         "wan_interface": net.wan_interface,
         "lan_ip": net.lan_ip,
+        // What the router sends the VPN networks to: the virtual IP in high
+        // availability, else the LAN IP of this server.
+        "gateway": gateway,
         "lan_ip6": net.lan_ip6,
         "forwarding": forwarding,
         "apply_enabled": app.apply_enabled,
