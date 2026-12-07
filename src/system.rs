@@ -385,6 +385,7 @@ fn iptables_rule(r: &FwdRule, wg: &str) -> Vec<String> {
 /// Firewall objects owned by one interface: iptables chains and nft table.
 pub struct FwNames {
     pub input: String,
+    pub output: String,
     pub forward: String,
     pub nat: String,
     pub nft_table: String,
@@ -393,6 +394,7 @@ pub struct FwNames {
 pub fn fw_names(iface: &str) -> FwNames {
     FwNames {
         input: format!("CURSUS-IN-{iface}"),
+        output: format!("CURSUS-OUT-{iface}"),
         forward: format!("CURSUS-FWD-{iface}"),
         nat: format!("CURSUS-NAT-{iface}"),
         nft_table: format!("cursus_{iface}"),
@@ -409,11 +411,14 @@ const LEGACY_NFT_TABLE: &str = "cursus";
 
 /// Copies for the VPN client journal (read by `capture`): DNS queries in
 /// clear, the first data packets of HTTPS connections (site name), and the
-/// first packet of every connection. Only copies: packets are not changed.
+/// first packet of every connection, and the DNS answers sent to the clients
+/// (which name each address has, to name the bytes of each connection). Only
+/// copies: packets are not changed.
 /// (match, prefix, bytes copied)
-fn log_matches() -> [(LogMatch, &'static str, u16); 3] {
+fn log_matches() -> [(LogMatch, &'static str, u16); 4] {
     [
         (LogMatch::Dns, "dns", 512),
+        (LogMatch::DnsAnswer, "dnsr", 1500),
         (LogMatch::TlsHello, "tls", 2048),
         (LogMatch::New, "new", 64),
     ]
@@ -422,6 +427,7 @@ fn log_matches() -> [(LogMatch, &'static str, u16); 3] {
 #[derive(Clone, Copy)]
 enum LogMatch {
     Dns,
+    DnsAnswer,
     TlsHello,
     New,
 }
@@ -429,17 +435,24 @@ enum LogMatch {
 fn nft_log_rule(m: LogMatch, prefix: &str, size: u16, wg: &str) -> String {
     let what = match m {
         LogMatch::Dns => "udp dport 53",
+        LogMatch::DnsAnswer => "udp sport 53",
         // SYN, ACK, then the ClientHello (one or two segments).
         LogMatch::TlsHello => "tcp dport 443 ct original packets 3-6 meta length 80-65535",
         LogMatch::New => "ct state new",
     };
+    // Answers go to the clients; everything else comes from them.
+    let dir = match m {
+        LogMatch::DnsAnswer => "oifname",
+        _ => "iifname",
+    };
     let g = crate::capture::NFLOG_GROUP;
-    format!("iifname \"{wg}\" {what} log prefix \"{prefix}\" group {g} snaplen {size}")
+    format!("{dir} \"{wg}\" {what} log prefix \"{prefix}\" group {g} snaplen {size}")
 }
 
 fn iptables_log_rule(m: LogMatch, prefix: &str, size: u16, wg: &str) -> Vec<String> {
     let what: &[&str] = match m {
         LogMatch::Dns => &["-p", "udp", "--dport", "53"],
+        LogMatch::DnsAnswer => &["-p", "udp", "--sport", "53"],
         LogMatch::TlsHello => &[
             "-p",
             "tcp",
@@ -460,7 +473,11 @@ fn iptables_log_rule(m: LogMatch, prefix: &str, size: u16, wg: &str) -> Vec<Stri
         ],
         LogMatch::New => &["-m", "conntrack", "--ctstate", "NEW"],
     };
-    let mut v: Vec<String> = ["-i", wg].iter().map(|s| s.to_string()).collect();
+    let dir = match m {
+        LogMatch::DnsAnswer => "-o",
+        _ => "-i",
+    };
+    let mut v: Vec<String> = [dir, wg].iter().map(|s| s.to_string()).collect();
     v.extend(what.iter().map(|s| s.to_string()));
     let g = crate::capture::NFLOG_GROUP.to_string();
     let size = size.to_string();
@@ -498,6 +515,13 @@ pub fn nft_ruleset(st: &Net, wan: &str, log: bool) -> String {
         ));
     }
     r.push_str(&format!("    udp dport {} accept\n  }}\n", s.listen_port));
+    if log {
+        // Answers of a resolver running on this server.
+        r.push_str(&format!(
+            "  chain output {{\n    type filter hook output priority filter - 5; policy accept;\n    {}\n  }}\n",
+            nft_log_rule(LogMatch::DnsAnswer, "dnsr", 1500, wg)
+        ));
+    }
     r.push_str(
         "  chain forward {\n    type filter hook forward priority filter - 5; policy accept;\n",
     );
@@ -563,8 +587,10 @@ pub fn iptables_rules(st: &Net, wan: &str, log: bool) -> Vec<IptRule> {
     let wg = s.interface.as_str();
     if log {
         let dns = iptables_log_rule(LogMatch::Dns, "dns", 512, wg);
+        let answers = iptables_log_rule(LogMatch::DnsAnswer, "dnsr", 1500, wg);
         for b in bins_for(Family::Any) {
             v.push((b, "filter", names.input.clone(), dns.clone()));
+            v.push((b, "filter", names.output.clone(), answers.clone()));
         }
     }
     for b in bins_for(Family::Any) {
@@ -807,10 +833,11 @@ fn sync_site_routes(sys: &Sys, st: &Net) -> Result<()> {
     Ok(())
 }
 
-fn hooks(iface: &str) -> [(&'static str, String, &'static str); 3] {
+fn hooks(iface: &str) -> [(&'static str, String, &'static str); 4] {
     let n = fw_names(iface);
     [
         ("filter", n.input, "INPUT"),
+        ("filter", n.output, "OUTPUT"),
         ("filter", n.forward, "FORWARD"),
         ("nat", n.nat, "POSTROUTING"),
     ]
@@ -1522,8 +1549,20 @@ mod tests {
             ipt[0],
             "-i wg0 -p udp --dport 53 -j NFLOG --nflog-group 4718 --nflog-prefix dns --nflog-size 512"
         );
-        assert!(ipt[1].contains("-m connbytes --connbytes 3:6"));
-        assert!(ipt[2].starts_with("-i wg0 -m conntrack --ctstate NEW -j NFLOG"));
+        assert_eq!(
+            ipt[1],
+            "-o wg0 -p udp --sport 53 -j NFLOG --nflog-group 4718 --nflog-prefix dnsr --nflog-size 1500"
+        );
+        assert!(ipt[2].contains("-m connbytes --connbytes 3:6"));
+        assert!(ipt[3].starts_with("-i wg0 -m conntrack --ctstate NEW -j NFLOG"));
+        // Answers of a resolver on this server: the output chain.
+        assert!(nft.contains(
+            "chain output {\n    type filter hook output priority filter - 5; policy accept;\n    oifname \"wg0\" udp sport 53 log prefix \"dnsr\""
+        ));
+        assert!(iptables_rules(&s, "eth0", true).iter().any(
+            |(_, _, c, r)| c == "CURSUS-OUT-wg0" && r.join(" ").contains("--nflog-prefix dnsr")
+        ));
+        assert!(!nft_ruleset(&s, "eth0", false).contains("chain output"));
     }
 
     #[test]

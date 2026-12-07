@@ -95,6 +95,61 @@ pub fn dns_question(msg: &[u8]) -> Option<(String, &'static str)> {
     if msg.len() < 12 || msg[2] & 0x80 != 0 {
         return None; // too short, or a response
     }
+    let (name, qtype, _) = question(msg)?;
+    Some((name, qtype_name(qtype)))
+}
+
+/// Name asked and addresses given by a DNS answer (A and AAAA records,
+/// following CNAMEs: every address belongs to the name asked).
+pub fn dns_answer(msg: &[u8]) -> Option<(String, Vec<IpAddr>)> {
+    if msg.len() < 12 || msg[2] & 0x80 == 0 || msg[3] & 0x0f != 0 {
+        return None; // too short, a query, or an error
+    }
+    let (name, _, mut i) = question(msg)?;
+    i += 4; // type, class
+    let answers = u16::from_be_bytes([msg[6], msg[7]]).min(64);
+    let mut ips = Vec::new();
+    for _ in 0..answers {
+        // A truncated copy keeps the records read so far.
+        let Some(at) = skip_name(msg, i) else { break };
+        let Some(head) = msg.get(at..at + 10) else {
+            break;
+        };
+        let typ = u16::from_be_bytes([head[0], head[1]]);
+        let len = u16::from_be_bytes([head[8], head[9]]) as usize;
+        let Some(data) = msg.get(at + 10..at + 10 + len) else {
+            break;
+        };
+        match (typ, data.len()) {
+            (1, 4) => ips.push(IpAddr::from(<[u8; 4]>::try_from(data).ok()?)),
+            (28, 16) => ips.push(IpAddr::from(<[u8; 16]>::try_from(data).ok()?)),
+            _ => {}
+        }
+        i = at + 10 + len;
+    }
+    (!ips.is_empty()).then_some((name, ips))
+}
+
+/// Position after a (possibly compressed) name.
+fn skip_name(msg: &[u8], mut i: usize) -> Option<usize> {
+    for _ in 0..128 {
+        let len = *msg.get(i)?;
+        if len == 0 {
+            return Some(i + 1);
+        }
+        if len & 0xc0 == 0xc0 {
+            return Some(i + 2);
+        }
+        if len > 63 {
+            return None;
+        }
+        i += 1 + len as usize;
+    }
+    None
+}
+
+/// The question of a DNS message: name, type, and where it ends.
+fn question(msg: &[u8]) -> Option<(String, u16, usize)> {
     if u16::from_be_bytes([msg[4], msg[5]]) == 0 {
         return None;
     }
@@ -119,7 +174,7 @@ pub fn dns_question(msg: &[u8]) -> Option<(String, &'static str)> {
     } else {
         labels.join(".")
     };
-    Some((name, qtype_name(qtype)))
+    Some((name, qtype, i))
 }
 
 fn qtype_name(t: u16) -> &'static str {
@@ -391,72 +446,328 @@ pub fn parse_datagram(buf: &[u8]) -> Vec<Message<'_>> {
     out
 }
 
-/// Netlink socket receiving the copies (Linux only).
+// --- Conntrack over netlink: bytes of each connection ------------------------------------
+//
+// The kernel counts the bytes of every connection it tracks (once
+// `nf_conntrack_acct` is on). Cursus lists them regularly and is told when a
+// connection ends, which gives the volume exchanged with each destination.
+
+const NFNL_SUBSYS_CTNETLINK: u16 = 1;
+const IPCTNL_MSG_CT_NEW: u16 = 0;
+const IPCTNL_MSG_CT_GET: u16 = 1;
+const IPCTNL_MSG_CT_DELETE: u16 = 2;
+const NLM_F_DUMP: u16 = 0x300;
+const NLMSG_DONE: u16 = 3;
+/// Netlink group announcing the end of connections.
+pub const NFNLGRP_CONNTRACK_DESTROY: u32 = 3;
+const CTA_TUPLE_ORIG: u16 = 1;
+const CTA_TUPLE_IP: u16 = 1;
+const CTA_TUPLE_PROTO: u16 = 2;
+const CTA_PROTO_NUM: u16 = 1;
+const CTA_PROTO_DST_PORT: u16 = 3;
+const CTA_COUNTERS_ORIG: u16 = 9;
+const CTA_COUNTERS_REPLY: u16 = 10;
+const CTA_COUNTERS_BYTES: u16 = 2;
+const CTA_ID: u16 = 12;
+
+/// One tracked connection, as opened by `src`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtEntry {
+    pub id: u32,
+    /// The connection has ended (its last counters).
+    pub gone: bool,
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub proto: u8,
+    pub dport: u16,
+    /// Bytes sent by `src`, then bytes sent back to it (none when the
+    /// kernel does not count them).
+    pub bytes: Option<(u64, u64)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CtMessage {
+    Entry(CtEntry),
+    /// End of a listing.
+    Done,
+    /// Answer to a request (0 = success, else -errno).
+    Ack(i32),
+}
+
+/// Request listing every tracked connection (both families).
+pub fn ct_dump_request(seq: u32) -> Vec<u8> {
+    let mut m = Vec::with_capacity(20);
+    m.extend_from_slice(&20u32.to_ne_bytes());
+    m.extend_from_slice(&((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET).to_ne_bytes());
+    m.extend_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+    m.extend_from_slice(&seq.to_ne_bytes());
+    m.extend_from_slice(&0u32.to_ne_bytes());
+    m.extend_from_slice(&[0, 0, 0, 0]); // nfgenmsg: any family
+    m
+}
+
+/// Netlink attributes of a message body: (type, data).
+fn attrs(b: &[u8]) -> Vec<(u16, &[u8])> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    while j + 4 <= b.len() {
+        let len = u16::from_ne_bytes([b[j], b[j + 1]]) as usize;
+        let typ = u16::from_ne_bytes([b[j + 2], b[j + 3]]) & 0x3fff;
+        if len < 4 || j + len > b.len() {
+            break;
+        }
+        out.push((typ, &b[j + 4..j + len]));
+        j += align4(len);
+    }
+    out
+}
+
+fn ct_entry(body: &[u8], gone: bool) -> Option<CtEntry> {
+    let top = attrs(body.get(4..)?);
+    let get = |list: &[(u16, &[u8])], typ: u16| -> Option<Vec<u8>> {
+        list.iter()
+            .find(|(t, _)| *t == typ)
+            .map(|(_, d)| d.to_vec())
+    };
+    let tuple = get(&top, CTA_TUPLE_ORIG)?;
+    let tuple = attrs(&tuple);
+    let ip = get(&tuple, CTA_TUPLE_IP)?;
+    let ip = attrs(&ip);
+    let addr = |d: &[u8]| -> Option<IpAddr> {
+        match d.len() {
+            4 => Some(IpAddr::from(<[u8; 4]>::try_from(d).ok()?)),
+            16 => Some(IpAddr::from(<[u8; 16]>::try_from(d).ok()?)),
+            _ => None,
+        }
+    };
+    // CTA_IP_V4_SRC/DST = 1/2, CTA_IP_V6_SRC/DST = 3/4.
+    let src = get(&ip, 1).or_else(|| get(&ip, 3)).and_then(|d| addr(&d))?;
+    let dst = get(&ip, 2).or_else(|| get(&ip, 4)).and_then(|d| addr(&d))?;
+    let proto = get(&tuple, CTA_TUPLE_PROTO)
+        .map(|p| {
+            attrs(&p)
+                .iter()
+                .map(|(t, d)| (*t, d.to_vec()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let num = proto
+        .iter()
+        .find(|(t, _)| *t == CTA_PROTO_NUM)
+        .and_then(|(_, d)| d.first().copied())
+        .unwrap_or(0);
+    let dport = proto
+        .iter()
+        .find(|(t, _)| *t == CTA_PROTO_DST_PORT)
+        .filter(|(_, d)| d.len() == 2)
+        .map(|(_, d)| u16::from_be_bytes([d[0], d[1]]))
+        .unwrap_or(0);
+    let counter = |typ: u16| -> Option<u64> {
+        let c = get(&top, typ)?;
+        let b = get(&attrs(&c), CTA_COUNTERS_BYTES)?;
+        Some(u64::from_be_bytes(b.as_slice().try_into().ok()?))
+    };
+    let bytes = counter(CTA_COUNTERS_ORIG).zip(counter(CTA_COUNTERS_REPLY));
+    let id = get(&top, CTA_ID)
+        .filter(|d| d.len() == 4)
+        .map(|d| u32::from_be_bytes([d[0], d[1], d[2], d[3]]))?;
+    Some(CtEntry {
+        id,
+        gone,
+        src,
+        dst,
+        proto: num,
+        dport,
+        bytes,
+    })
+}
+
+/// Split a conntrack netlink datagram into messages.
+pub fn parse_ct(buf: &[u8]) -> Vec<CtMessage> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 16 <= buf.len() {
+        let len = u32::from_ne_bytes(buf[i..i + 4].try_into().unwrap_or_default()) as usize;
+        let typ = u16::from_ne_bytes([buf[i + 4], buf[i + 5]]);
+        if len < 16 || i + len > buf.len() {
+            break;
+        }
+        let body = &buf[i + 16..i + len];
+        match typ {
+            NLMSG_DONE => out.push(CtMessage::Done),
+            NLMSG_ERROR if body.len() >= 4 => out.push(CtMessage::Ack(i32::from_ne_bytes(
+                body[..4].try_into().unwrap_or_default(),
+            ))),
+            t if t >> 8 == NFNL_SUBSYS_CTNETLINK => {
+                let msg = t & 0xff;
+                if msg == IPCTNL_MSG_CT_NEW || msg == IPCTNL_MSG_CT_DELETE {
+                    if let Some(e) = ct_entry(body, msg == IPCTNL_MSG_CT_DELETE) {
+                        out.push(CtMessage::Entry(e));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += align4(len);
+    }
+    out
+}
+
+/// Netlink sockets: packet copies and connection counters (Linux only).
 #[cfg(target_os = "linux")]
 pub mod socket {
     use anyhow::{bail, Result};
+
+    /// Turn on the byte counters of tracked connections (new connections
+    /// only: those already open stay uncounted).
+    pub fn enable_conntrack_accounting() -> std::io::Result<()> {
+        std::fs::write("/proc/sys/net/netfilter/nf_conntrack_acct", "1")
+    }
+
+    /// Netlink netfilter socket: `groups` is the bitmask of the groups
+    /// joined (0 for none).
+    fn open_netfilter(groups: u32) -> Result<i32> {
+        // SAFETY: plain socket calls on a new descriptor.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_NETFILTER,
+            )
+        };
+        if fd < 0 {
+            bail!("netlink socket: {}", std::io::Error::last_os_error());
+        }
+        // SAFETY: sockaddr_nl is plain data; zeroed is a valid value.
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as u16;
+        addr.nl_groups = groups;
+        let size = 4 << 20;
+        // SAFETY: pointers to live locals with their exact sizes.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &size as *const i32 as *const libc::c_void,
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            );
+            // Wake up every 2 s even without traffic (flush, turned off?).
+            let timeout = libc::timeval {
+                tv_sec: 2,
+                tv_usec: 0,
+            };
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &timeout as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+            if libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            ) < 0
+            {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                bail!("netlink bind: {err}");
+            }
+        }
+        Ok(fd)
+    }
+
+    /// Counters of the tracked connections: a listing on demand, and the
+    /// last counters of each connection that ends.
+    pub struct ConntrackSocket {
+        dump: NflogSocket,
+        events: NflogSocket,
+        seq: u32,
+    }
+
+    impl ConntrackSocket {
+        pub fn open() -> Result<ConntrackSocket> {
+            let events = NflogSocket {
+                fd: open_netfilter(1 << (super::NFNLGRP_CONNTRACK_DESTROY - 1))?,
+            };
+            let dump = NflogSocket {
+                fd: open_netfilter(0)?,
+            };
+            Ok(ConntrackSocket {
+                dump,
+                events,
+                seq: 0,
+            })
+        }
+
+        /// Every connection tracked now.
+        pub fn list(&mut self, buf: &mut [u8]) -> Result<Vec<super::CtEntry>> {
+            self.seq = self.seq.wrapping_add(1);
+            self.dump.send(&super::ct_dump_request(self.seq))?;
+            let mut out = Vec::new();
+            loop {
+                let n = self.dump.recv(buf, 0)?;
+                if n == 0 {
+                    bail!("no answer to the connection listing");
+                }
+                for m in super::parse_ct(&buf[..n]) {
+                    match m {
+                        super::CtMessage::Entry(e) => out.push(e),
+                        super::CtMessage::Done => return Ok(out),
+                        super::CtMessage::Ack(0) => {}
+                        super::CtMessage::Ack(e) => bail!(
+                            "cannot list the connections: {}",
+                            std::io::Error::from_raw_os_error(-e)
+                        ),
+                    }
+                }
+            }
+        }
+
+        /// Connections that ended since the last call (never waits).
+        pub fn ended(&self, buf: &mut [u8]) -> Result<Vec<super::CtEntry>> {
+            let mut out = Vec::new();
+            loop {
+                let n = self.events.recv(buf, libc::MSG_DONTWAIT)?;
+                if n == 0 {
+                    return Ok(out);
+                }
+                out.extend(
+                    super::parse_ct(&buf[..n])
+                        .into_iter()
+                        .filter_map(|m| match m {
+                            super::CtMessage::Entry(e) if e.gone => Some(e),
+                            _ => None,
+                        }),
+                );
+            }
+        }
+    }
 
     pub struct NflogSocket {
         fd: i32,
     }
 
     impl NflogSocket {
+        fn send(&self, msg: &[u8]) -> Result<()> {
+            // SAFETY: msg is a live buffer of msg.len() bytes.
+            let n =
+                unsafe { libc::send(self.fd, msg.as_ptr() as *const libc::c_void, msg.len(), 0) };
+            if n < 0 {
+                bail!("netlink send: {}", std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
         pub fn open(group: u16) -> Result<NflogSocket> {
-            // SAFETY: plain socket calls on a descriptor owned by this struct.
-            let fd = unsafe {
-                libc::socket(
-                    libc::AF_NETLINK,
-                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                    libc::NETLINK_NETFILTER,
-                )
+            let s = NflogSocket {
+                fd: open_netfilter(0)?,
             };
-            if fd < 0 {
-                bail!("netlink socket: {}", std::io::Error::last_os_error());
-            }
-            let s = NflogSocket { fd };
-            // SAFETY: sockaddr_nl is plain data; zeroed is a valid value.
-            let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-            addr.nl_family = libc::AF_NETLINK as u16;
-            let size = 4 << 20;
-            // SAFETY: pointers to live locals with their exact sizes.
-            unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVBUF,
-                    &size as *const i32 as *const libc::c_void,
-                    std::mem::size_of::<i32>() as libc::socklen_t,
-                );
-                // Wake up every 2 s even without traffic (flush, turned off?).
-                let timeout = libc::timeval {
-                    tv_sec: 2,
-                    tv_usec: 0,
-                };
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVTIMEO,
-                    &timeout as *const libc::timeval as *const libc::c_void,
-                    std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-                );
-                if libc::bind(
-                    fd,
-                    &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-                ) < 0
-                {
-                    bail!("netlink bind: {}", std::io::Error::last_os_error());
-                }
-            }
             let mut buf = vec![0u8; 8192];
             for msg in super::bind_messages(group) {
-                // SAFETY: msg is a live buffer of msg.len() bytes.
-                let n =
-                    unsafe { libc::send(fd, msg.as_ptr() as *const libc::c_void, msg.len(), 0) };
-                if n < 0 {
-                    bail!("netlink send: {}", std::io::Error::last_os_error());
-                }
-                let n = s.recv(&mut buf)?;
+                s.send(&msg)?;
+                let n = s.recv(&mut buf, 0)?;
                 for m in super::parse_datagram(&buf[..n]) {
                     if let super::Message::Ack(e) = m {
                         if e != 0 {
@@ -471,13 +782,19 @@ pub mod socket {
             Ok(s)
         }
 
-        /// Wait up to 2 s for the next datagram (0 bytes: nothing came). Lost
-        /// copies (receive buffer full) are skipped.
-        pub fn recv(&self, buf: &mut [u8]) -> Result<usize> {
+        /// Wait up to 2 s for the next datagram (0 bytes: nothing came; with
+        /// MSG_DONTWAIT, nothing waiting). Lost datagrams (receive buffer
+        /// full) are skipped.
+        pub fn recv(&self, buf: &mut [u8], flags: i32) -> Result<usize> {
             loop {
                 // SAFETY: buf is a live buffer of buf.len() bytes.
                 let n = unsafe {
-                    libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                    libc::recv(
+                        self.fd,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                        flags,
+                    )
                 };
                 if n >= 0 {
                     return Ok(n as usize);
@@ -513,11 +830,46 @@ pub struct Owner {
 
 /// Turns copied packets into journal events, merging repeats: the same
 /// connection, query or site within one minute is written once with a count.
+/// It also sums the bytes of each client's connections per destination and
+/// per minute, named from the DNS answers and HTTPS site names seen.
 #[derive(Default)]
 pub struct Aggregator {
     tls: TlsJoiner,
     seen: HashMap<Key, Seen>,
+    /// (client address, destination address) → name and when it was seen.
+    names: HashMap<(IpAddr, IpAddr), (String, u64)>,
+    /// Counters of the connections of clients, by conntrack id.
+    conns: HashMap<u32, Conn>,
+    /// A first listing has set the starting counters.
+    listed: bool,
+    usage: HashMap<UsageKey, Usage>,
 }
+
+struct Conn {
+    rx: u64,
+    tx: u64,
+    /// Name of the destination (its address when unknown).
+    host: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UsageKey {
+    minute: u64,
+    client: String,
+    iface: String,
+    host: String,
+}
+
+struct Usage {
+    first: u64,
+    rx: u64,
+    tx: u64,
+}
+
+/// Names kept this long after they were last seen (long connections are
+/// named when first listed, so this only needs to cover their start).
+const NAME_TTL: u64 = 6 * 3600;
+const MAX_NAMES: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -547,6 +899,17 @@ impl Aggregator {
         let Some(p) = parse_ip(payload) else {
             return;
         };
+        if prefix == "dnsr" {
+            // DNS answer to a client: remember which name each address has.
+            if p.proto == 17 && owner(p.dst).is_some() {
+                if let Some((name, ips)) = dns_answer(p.data) {
+                    for ip in ips {
+                        self.name(p.dst, ip, &name, now);
+                    }
+                }
+            }
+            return;
+        }
         let Some(o) = owner(p.src) else {
             return; // not from a client (or a client deleted since)
         };
@@ -557,7 +920,10 @@ impl Aggregator {
                 None => return,
             },
             "tls" if p.proto == 6 => match self.tls.feed(&p, now) {
-                Some(name) => ("tls", name),
+                Some(name) => {
+                    self.name(p.src, p.dst, &name, now);
+                    ("tls", name)
+                }
                 None => return,
             },
             // DNS queries have their own rule: no flow line for them.
@@ -588,6 +954,79 @@ impl Aggregator {
             });
     }
 
+    fn name(&mut self, client: IpAddr, dst: IpAddr, name: &str, now: u64) {
+        if self.names.len() >= MAX_NAMES {
+            self.names.retain(|_, (_, t)| now.saturating_sub(*t) < 600);
+        }
+        self.names.insert((client, dst), (name.to_string(), now));
+    }
+
+    /// Counters of a tracked connection, from a listing or at its end: the
+    /// bytes since the previous look are added to its client's usage.
+    pub fn connection(&mut self, e: &CtEntry, now: u64, owner: impl Fn(IpAddr) -> Option<Owner>) {
+        let Some((rx, tx)) = e.bytes else {
+            return; // counters off
+        };
+        if matches!(e.proto, 6 | 17) && e.dport == 53 {
+            return; // DNS: counted as queries
+        }
+        let Some(o) = owner(e.src) else {
+            return; // not opened by a client
+        };
+        let (rx0, tx0, host) = match self.conns.remove(&e.id) {
+            Some(c) => (c.rx, c.tx, c.host),
+            None => {
+                let host = self
+                    .names
+                    .get(&(e.src, e.dst))
+                    .map(|(n, _)| n.clone())
+                    .unwrap_or_else(|| e.dst.to_string());
+                // Open before the first listing: its past bytes are not ours.
+                if !self.listed && !e.gone {
+                    (rx, tx, host)
+                } else {
+                    (0, 0, host)
+                }
+            }
+        };
+        if !e.gone {
+            self.conns.insert(
+                e.id,
+                Conn {
+                    rx,
+                    tx,
+                    host: host.clone(),
+                },
+            );
+        }
+        let (drx, dtx) = (rx.saturating_sub(rx0), tx.saturating_sub(tx0));
+        if drx + dtx == 0 {
+            return;
+        }
+        let u = self
+            .usage
+            .entry(UsageKey {
+                minute: now / 60,
+                client: o.client,
+                iface: o.iface,
+                host,
+            })
+            .or_insert(Usage {
+                first: now,
+                rx: 0,
+                tx: 0,
+            });
+        u.rx += drx;
+        u.tx += dtx;
+    }
+
+    /// End of a listing: forget the connections it no longer holds (their
+    /// end was missed).
+    pub fn listed(&mut self, ids: &std::collections::HashSet<u32>) {
+        self.conns.retain(|id, _| ids.contains(id));
+        self.listed = true;
+    }
+
     /// Events of the minutes before `now` (all of them with `all`).
     pub fn flush(&mut self, now: u64, all: bool) -> Vec<serde_json::Value> {
         let minute = now / 60;
@@ -612,6 +1051,26 @@ impl Aggregator {
             out.push((s.first, e));
             false
         });
+        // Bytes exchanged with each destination ("rx": sent by the client,
+        // as for the sessions, where it is what the server received).
+        self.usage.retain(|k, u| {
+            if !all && k.minute >= minute {
+                return true;
+            }
+            let mut e = serde_json::json!({
+                "t": u.first, "client": k.client, "iface": k.iface, "kind": "usage",
+                "rx": u.rx, "tx": u.tx,
+            });
+            if k.host.parse::<IpAddr>().is_ok() {
+                e["dst"] = k.host.clone().into();
+            } else {
+                e["name"] = k.host.clone().into();
+            }
+            out.push((u.first, e));
+            false
+        });
+        self.names
+            .retain(|_, (_, t)| now.saturating_sub(*t) < NAME_TTL);
         out.sort_by_key(|(t, _)| *t);
         out.into_iter().map(|(_, e)| e).collect()
     }
@@ -703,6 +1162,221 @@ mod tests {
         let p = parse_ip(&pkt).unwrap();
         assert_eq!((p.proto, p.sport, p.dport), (17, 5353, 53));
         assert_eq!(p.data, &q[..]);
+    }
+
+    /// DNS answer to `dns_query(name, 1)`: a CNAME, then two A records.
+    fn dns_reply(name: &str, ips: &[[u8; 4]]) -> Vec<u8> {
+        let mut m = dns_query(name, 1);
+        m[2] = 0x81;
+        m[3] = 0x80;
+        m[7] = 1 + ips.len() as u8;
+        // CNAME pointing to "cdn" + the question name (compressed).
+        m.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 6, 3, b'c', b'd', b'n', 0xc0, 12,
+        ]);
+        for ip in ips {
+            m.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            m.extend_from_slice(ip);
+        }
+        m
+    }
+
+    #[test]
+    fn dns_answers_give_the_addresses_of_the_name() {
+        let r = dns_reply("video.example", &[[203, 0, 113, 5], [203, 0, 113, 6]]);
+        let (name, ips) = dns_answer(&r).unwrap();
+        assert_eq!(name, "video.example");
+        assert_eq!(
+            ips,
+            [
+                "203.0.113.5".parse::<IpAddr>().unwrap(),
+                "203.0.113.6".parse().unwrap()
+            ]
+        );
+        // A truncated copy keeps what it holds; a query or an error gives nothing.
+        assert_eq!(dns_answer(&r[..r.len() - 2]).unwrap().1.len(), 1);
+        assert_eq!(dns_answer(&dns_query("video.example", 1)), None);
+        let mut nx = r.clone();
+        nx[3] = 0x83;
+        assert_eq!(dns_answer(&nx), None);
+    }
+
+    /// A conntrack message as the kernel sends it.
+    fn ct_message(
+        id: u32,
+        gone: bool,
+        src: [u8; 4],
+        dst: [u8; 4],
+        dport: u16,
+        bytes: Option<(u64, u64)>,
+    ) -> Vec<u8> {
+        let nest = |typ: u16, inner: &[u8]| {
+            let mut v = Vec::new();
+            attr(&mut v, typ | 0x8000, inner);
+            v
+        };
+        let mut ip = Vec::new();
+        attr(&mut ip, 1, &src);
+        attr(&mut ip, 2, &dst);
+        let mut proto = Vec::new();
+        attr(&mut proto, CTA_PROTO_NUM, &[6]);
+        attr(&mut proto, 2, &40000u16.to_be_bytes());
+        attr(&mut proto, CTA_PROTO_DST_PORT, &dport.to_be_bytes());
+        let mut tuple = nest(CTA_TUPLE_IP, &ip);
+        tuple.extend(nest(CTA_TUPLE_PROTO, &proto));
+        let mut body = vec![2, 0, 0, 0];
+        body.extend(nest(CTA_TUPLE_ORIG, &tuple));
+        if let Some((orig, reply)) = bytes {
+            for (typ, n) in [(CTA_COUNTERS_ORIG, orig), (CTA_COUNTERS_REPLY, reply)] {
+                let mut c = Vec::new();
+                attr(&mut c, 1, &7u64.to_be_bytes());
+                attr(&mut c, CTA_COUNTERS_BYTES, &n.to_be_bytes());
+                body.extend(nest(typ, &c));
+            }
+        }
+        attr(&mut body, CTA_ID, &id.to_be_bytes());
+        let typ = (NFNL_SUBSYS_CTNETLINK << 8)
+            | if gone {
+                IPCTNL_MSG_CT_DELETE
+            } else {
+                IPCTNL_MSG_CT_NEW
+            };
+        let mut m = ((16 + body.len()) as u32).to_ne_bytes().to_vec();
+        m.extend_from_slice(&typ.to_ne_bytes());
+        m.extend_from_slice(&[0; 10]);
+        m.extend_from_slice(&body);
+        m
+    }
+
+    #[test]
+    fn connection_counters_are_read() {
+        let req = ct_dump_request(9);
+        assert_eq!(req.len(), 20);
+        assert_eq!(u16::from_ne_bytes([req[4], req[5]]), (1 << 8) | 1);
+        let mut dgram = ct_message(
+            77,
+            false,
+            [10, 0, 0, 2],
+            [203, 0, 113, 5],
+            443,
+            Some((1000, 50_000)),
+        );
+        dgram.extend(ct_message(
+            78,
+            true,
+            [10, 0, 0, 2],
+            [203, 0, 113, 6],
+            443,
+            None,
+        ));
+        let mut done = 20u32.to_ne_bytes().to_vec();
+        done.extend_from_slice(&NLMSG_DONE.to_ne_bytes());
+        done.extend_from_slice(&[0; 14]);
+        dgram.extend(done);
+        let msgs = parse_ct(&dgram);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            msgs[0],
+            CtMessage::Entry(CtEntry {
+                id: 77,
+                gone: false,
+                src: "10.0.0.2".parse().unwrap(),
+                dst: "203.0.113.5".parse().unwrap(),
+                proto: 6,
+                dport: 443,
+                bytes: Some((1000, 50_000)),
+            })
+        );
+        match &msgs[1] {
+            CtMessage::Entry(e) => assert!(e.gone && e.bytes.is_none() && e.id == 78),
+            m => panic!("{m:?}"),
+        }
+        assert_eq!(msgs[2], CtMessage::Done);
+    }
+
+    #[test]
+    fn bytes_are_summed_per_named_destination_and_minute() {
+        let owner = |ip: IpAddr| {
+            (ip.to_string() == "10.0.0.2").then(|| Owner {
+                client: "alice".into(),
+                iface: "wg0".into(),
+            })
+        };
+        let entry = |id, dst: [u8; 4], rx, tx, gone| CtEntry {
+            id,
+            gone,
+            src: "10.0.0.2".parse().unwrap(),
+            dst: IpAddr::from(dst),
+            proto: 17,
+            dport: 443,
+            bytes: Some((rx, tx)),
+        };
+        let mut a = Aggregator::default();
+        // The answer names 203.0.113.5 for this client.
+        let answer = ipv4(
+            17,
+            [192, 168, 60, 1],
+            [10, 0, 0, 2],
+            &udp(53, 5000, &dns_reply("video.example", &[[203, 0, 113, 5]])),
+        );
+        a.packet("dnsr", &answer, 100, owner);
+        // First listing: a connection already open only sets its start.
+        a.connection(
+            &entry(1, [198, 51, 100, 1], 5_000, 9_000_000, false),
+            100,
+            owner,
+        );
+        a.listed(&[1].into_iter().collect());
+        a.connection(
+            &entry(1, [198, 51, 100, 1], 6_000, 9_100_000, false),
+            110,
+            owner,
+        );
+        // A new connection, listed twice, then ended.
+        a.connection(
+            &entry(2, [203, 0, 113, 5], 1_000, 400_000, false),
+            110,
+            owner,
+        );
+        a.connection(
+            &entry(2, [203, 0, 113, 5], 2_000, 900_000, true),
+            115,
+            owner,
+        );
+        // Not from a client, and DNS itself: ignored.
+        a.connection(
+            &CtEntry {
+                src: "192.168.60.9".parse().unwrap(),
+                ..entry(3, [1, 1, 1, 1], 1, 1, false)
+            },
+            115,
+            owner,
+        );
+        a.connection(
+            &CtEntry {
+                dport: 53,
+                ..entry(4, [1, 1, 1, 1], 1, 1, false)
+            },
+            115,
+            owner,
+        );
+        let ev: Vec<_> = a
+            .flush(200, false)
+            .into_iter()
+            .filter(|e| e["kind"] == "usage")
+            .collect();
+        assert_eq!(ev.len(), 2);
+        let named = ev.iter().find(|e| e["name"] == "video.example").unwrap();
+        assert_eq!(
+            (named["rx"].as_u64(), named["tx"].as_u64()),
+            (Some(2_000), Some(900_000))
+        );
+        let bare = ev.iter().find(|e| e["dst"] == "198.51.100.1").unwrap();
+        assert_eq!(
+            (bare["rx"].as_u64(), bare["tx"].as_u64()),
+            (Some(1_000), Some(100_000))
+        );
+        assert_eq!(bare["iface"], "wg0");
     }
 
     #[test]

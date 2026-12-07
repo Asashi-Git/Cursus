@@ -1992,7 +1992,7 @@ const ACTION_LABELS = {
 };
 const VPN_KINDS = [
   ["connect", "Connection"], ["disconnect", "Disconnection"], ["roam", "Public IP changed"],
-  ["flow", "Connection opened"], ["dns", "DNS query"], ["tls", "HTTPS site"],
+  ["flow", "Connection opened"], ["dns", "DNS query"], ["tls", "HTTPS site"], ["usage", "Data exchanged"],
 ];
 
 ui.logs = { kind: "audit", next: null, count: 0 };
@@ -2219,6 +2219,10 @@ function vpnRow(e) {
       details.push(t("connected {d}", { d: duration(e.duration || 0) }));
       details.push(`↓ ${bytes(e.rx || 0)} ↑ ${bytes(e.tx || 0)}`);
     }
+  } else if (e.kind === "usage") {
+    // Bytes of one minute with a destination (by name when known).
+    dest = e.dst || "";
+    details.push(`↓ ${bytes(e.rx || 0)} ↑ ${bytes(e.tx || 0)}`);
   } else {
     dest = `${e.dst}${e.port ? `:${e.port}` : ""} ${e.proto || ""}`;
   }
@@ -2334,6 +2338,7 @@ async function loadPeerActivity() {
     const r = await api("GET", `${peerPath(p, "/activity")}&days=${ui.peerDays}`);
     if (ui.peerOpen !== p) return; // another client was opened meanwhile
     off.classList.add("hidden");
+    ui.peerActivity = r;
     body.innerHTML = activityHtml(r);
     // Sizes through the CSSOM: the CSP refuses style attributes.
     $$("[data-w]", body).forEach((el) => { el.style.width = `${el.dataset.w}%`; });
@@ -2349,16 +2354,71 @@ async function loadPeerActivity() {
 }
 
 /** Ranked bars: label, bar scaled to the first (largest) value, value. */
-function rankList(items, label, value, title = () => "") {
+function rankList(items, label, value, title = () => "", fmt = fmtCount, badge = () => "") {
   if (!items.length) return `<p class="act-empty">${esc(t("Nothing recorded over this period."))}</p>`;
   const max = Math.max(...items.map(value), 1);
   return `<ol class="rank">${items.map((it, i) => {
     const v = value(it);
-    return `<li title="${esc(title(it))}"><span class="pos">${i + 1}</span><span class="label mono">${esc(label(it))}</span>
+    return `<li title="${esc(title(it))}"><span class="pos">${i + 1}</span><span class="label"><span class="mono">${esc(label(it))}</span>${badge(it)}</span>
       <span class="track"><span class="bar" data-w="${Math.max(1, Math.round((v / max) * 100))}"></span></span>
-      <span class="val">${esc(fmtCount(v))}</span></li>`;
+      <span class="val">${esc(fmt(v))}</span></li>`;
   }).join("")}</ol>`;
 }
+
+// Ranking of the sites: by active time, volume or requests; background
+// services (updates, notifications, telemetry) hidden or not.
+const SITE_RANKS = {
+  active: { label: "Active time", value: (x) => x.active, tie: (x) => x.bytes, fmt: (v) => duration(v * 60) },
+  volume: { label: "Volume", value: (x) => x.bytes, tie: (x) => x.active, fmt: (v) => bytes(v) },
+  requests: { label: "Requests", value: (x) => x.hits, tie: (x) => x.last, fmt: fmtCount },
+};
+ui.siteRank = localStorage.getItem("cursus-site-rank");
+ui.hideBackground = localStorage.getItem("cursus-hide-background") !== "0";
+
+function sitesHtml(s) {
+  const rank = SITE_RANKS[ui.siteRank] && (s.volume || ui.siteRank === "requests")
+    ? ui.siteRank : (s.volume ? "active" : "requests");
+  const r = SITE_RANKS[rank];
+  const items = s.sites
+    .filter((x) => r.value(x) > 0 && !(ui.hideBackground && x.background))
+    .sort((a, b) => r.value(b) - r.value(a) || r.tie(b) - r.tie(a))
+    .slice(0, 10);
+  const picker = `<div class="range-picker site-rank" role="radiogroup" aria-label="${esc(t("Rank the sites by"))}">${
+    Object.entries(SITE_RANKS).map(([k, v]) => `<button type="button" role="radio" data-site-rank="${k}"
+      aria-checked="${k === rank}"${k !== "requests" && !s.volume ? " disabled" : ""}>${esc(t(v.label))}</button>`).join("")}</div>`;
+  const hide = `<label class="check site-bg"><input type="checkbox" data-site-bg${ui.hideBackground ? " checked" : ""}>${esc(t("Hide background services"))}</label>`;
+  const title = (x) => [
+    x.hosts.join(", "),
+    t("{n} requests", { n: fmtCount(x.hits) }),
+    s.volume ? `${bytes(x.bytes)} · ${t("active {d}", { d: duration(x.active * 60) })}` : "",
+    t("last: {d}", { d: logTime(x.last) }),
+  ].filter(Boolean).join(" · ");
+  const badge = (x) => x.background ? ` <span class="badge bg-badge">${esc(t("background"))}</span>` : "";
+  const note = s.volume ? "" : `<p class="act-empty">${esc(t("No volume recorded over this period: sites are ranked by requests."))}</p>`;
+  return `<div class="act-head"><h5>${esc(t("Top 10 sites visited"))}</h5><div class="act-tools">${hide}${picker}</div></div>
+    ${note}${rankList(items, (x) => x.site, r.value, title, r.fmt, badge)}`;
+}
+
+function renderSites() {
+  const box = $("#act-sites");
+  if (!box || !ui.peerActivity) return;
+  box.innerHTML = sitesHtml(ui.peerActivity.summary);
+  $$("[data-w]", box).forEach((el) => { el.style.width = `${el.dataset.w}%`; });
+}
+
+$("#peer-activity-body").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-site-rank]");
+  if (!b || b.disabled) return;
+  ui.siteRank = b.dataset.siteRank;
+  localStorage.setItem("cursus-site-rank", ui.siteRank);
+  renderSites();
+});
+$("#peer-activity-body").addEventListener("change", (e) => {
+  if (!e.target.matches("[data-site-bg]")) return;
+  ui.hideBackground = e.target.checked;
+  localStorage.setItem("cursus-hide-background", ui.hideBackground ? "1" : "0");
+  renderSites();
+});
 
 function activityHtml(r) {
   const s = r.summary;
@@ -2370,9 +2430,7 @@ function activityHtml(r) {
     ${tile("Volume", ses.rx || ses.tx ? `↓ ${bytes(ses.rx)} ↑ ${bytes(ses.tx)}` : "–")}
     ${tile("Last connection", ses.last_connect ? ago(ses.last_connect) : "–")}
   </div>`;
-  const sites = `<div class="act-block"><h5>${esc(t("Top 10 sites visited"))}</h5>
-    ${rankList(s.sites, (x) => x.site, (x) => x.hits,
-      (x) => `${x.hosts.join(", ")}${x.hosts.length ? " · " : ""}${t("last: {d}", { d: logTime(x.last) })}`)}</div>`;
+  const sites = `<div class="act-block" id="act-sites">${sitesHtml(s)}</div>`;
   const services = `<div class="act-block"><h5>${esc(t("Services used"))}</h5>
     ${rankList(s.services, (x) => `${x.name || x.proto.toUpperCase()} ${x.port ? `· ${x.port}` : ""}`.trim(), (x) => x.hits,
       (x) => `${x.proto}/${x.port}`)}</div>`;
@@ -2402,7 +2460,7 @@ function activityHtml(r) {
     ? t("Recorded since {d} (the journal was off before).", { d: logTime(r.since) }) + " "
     : "";
   return `${tiles}${sites}<div class="act-grid">${services}${endpoints}</div>${dests}${days}
-    <p class="act-note">${esc(since + t("Sites are counted from DNS queries and HTTPS connections, grouped by domain. Encrypted DNS and QUIC (HTTP/3) are missing. This consultation is recorded in the journal of web actions."))}</p>`;
+    <p class="act-note">${esc(since + t("Requests: DNS queries and HTTPS connections. Volume: bytes exchanged with each destination, named from the DNS answers and HTTPS site names (without a name, the address is shown). Active time: minutes with at least 32 KB exchanged, which leaves out keep-alives and notifications. Sites are grouped by domain; background services (updates, notifications, telemetry, certificate checks) are marked. Time and volume include the session in progress. This consultation is recorded in the journal of web actions."))}</p>`;
 }
 
 // --- Boot ------------------------------------------------------------------------

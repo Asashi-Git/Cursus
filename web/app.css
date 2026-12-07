@@ -542,6 +542,14 @@ body.operator .admin-only { display: none !important; }
 .act-tile strong { display: block; font-size: 17px; font-weight: 600; margin-top: 4px; }
 .act-block { margin-bottom: 20px; }
 .act-block h5 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text); }
+.act-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 10px; }
+.act-head h5 { margin: 0; }
+.act-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.site-rank button { font-size: 12.5px; padding: 3px 10px; }
+.site-rank button:disabled { opacity: .4; cursor: default; }
+.site-bg { font-size: 12.5px; color: var(--muted); gap: 8px; }
+.rank .label .mono { overflow: hidden; text-overflow: ellipsis; }
+.bg-badge { margin-left: 8px; font-size: 11px; padding: 0 6px; vertical-align: 1px; }
 .act-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; }
 .act-empty { color: var(--muted); font-size: 13px; margin: 0; }
 /* Ranked bars: one hue, value written next to the bar */

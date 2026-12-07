@@ -294,6 +294,8 @@ code=$("${C[@]}" -o /dev/null -w '%{http_code}' -X PUT -d '{"enabled":true,"mont
 "${C[@]}" -f -o /dev/null -X PUT -d "{\"enabled\":true,\"months\":6,\"code\":\"$(oathtool --totp -b "$SECRET")\"}" \
   "$API/api/logs/settings" || fail "cannot turn the VPN journal on"
 iptables -S CURSUS-FWD-wg0 | grep -q -- '--nflog-prefix dns' || fail "no NFLOG rule for DNS"
+iptables -S CURSUS-OUT-wg0 | grep -q -- '--nflog-prefix dnsr' || fail "no NFLOG rule for the answers of a local resolver"
+iptables -S CURSUS-FWD-wg0 | grep -q -- '-o wg0 -p udp -m udp --sport 53 -j NFLOG' || fail "no NFLOG rule for DNS answers"
 sleep 7 # the reader opens its socket within 5 s
 "${C[@]}" -f "$API/api/logs/settings" | grep -q '"error":null' || fail "VPN journal error: $("${C[@]}" "$API/api/logs/settings")"
 "${C[@]}" -f "$API/api/logs/settings" | grep -q '"disk":{"audit":[0-9]*,"free":[1-9][0-9]*,"low":[a-z]*,"total":[1-9]' \
@@ -330,6 +332,55 @@ grep -q '"site":"e2e-test.example"' <<<"$act" && grep -q '"site":"sni-test.examp
   || fail "consultation of a client's activity not journaled"
 grep -q '"port":8000' <<<"$act" || fail "destination missing from the client activity: $act"
 kill "$TLS_PID" 2>/dev/null || true
+
+step "VPN client journal: volume per site, named from the DNS answers"
+# A resolver on the LAN answering big.example → 192.168.100.2, and a web
+# server there sending 3 MB.
+cat >"$WORK/dns.py" <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("192.168.100.2", 53))
+while True:
+    q, a = s.recvfrom(512)
+    r = q[:2] + b"\x81\x80" + q[4:6] + b"\x00\x01\x00\x00\x00\x00" + q[12:]
+    r += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + bytes([192, 168, 100, 2])
+    s.sendto(r, a)
+PY
+cat >"$WORK/big.py" <<'PY'
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "3000000")
+        self.end_headers()
+        self.wfile.write(b"x" * 3000000)
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("192.168.100.2", 8081), H).serve_forever()
+PY
+ip netns exec lan python3 "$WORK/dns.py" &
+DNS_PID=$!
+ip netns exec lan python3 "$WORK/big.py" &
+BIG_PID=$!
+sleep 1
+ip netns exec client python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+s.sendto(bytes.fromhex("abcd01000001000000000000") + b"\x03big\x07example\x00\x00\x01\x00\x01", ("192.168.100.2", 53))
+assert s.recv(512)[:2] == bytes.fromhex("abcd")' || fail "the test resolver did not answer"
+sysctl -n net.netfilter.nf_conntrack_acct | grep -qx 1 || fail "connection byte counters not turned on"
+ip netns exec client curl -sf --max-time 10 -o /dev/null http://192.168.100.2:8081/ || fail "download through the tunnel failed"
+for _ in $(seq 30); do
+  vpnlog usage | grep -q '"name":"big.example"' && break
+  sleep 3
+done
+vpnlog usage | grep -q '"name":"big.example"' || fail "bytes of the download not journaled: $(vpnlog usage)"
+act="$("${C[@]}" -f "$API/api/peers/alice/activity?interface=wg0&days=1")"
+grep -q '"volume":true' <<<"$act" || fail "no volume in the client activity: $act"
+grep -Eq '"active":[1-9][0-9]*,"background":false,"bytes":[0-9]{7,},"hits":[0-9]+,"hosts":\[[^]]*\],"last":[0-9]+,"site":"big.example"' <<<"$act" \
+  || fail "3 MB to big.example not counted: $act"
+grep -Eq '"connected":[1-9]' <<<"$act" || fail "the session in progress is not counted: $act"
+kill "$DNS_PID" "$BIG_PID" 2>/dev/null || true
 "${C[@]}" -f "$API/api/logs/audit?what=logs" | grep -q '"action":"logs.view_vpn"' || fail "consultation of the VPN journal not journaled"
 ls "$LOGS"/vpn-*.jsonl >/dev/null || fail "no VPN journal file"
 
@@ -338,6 +389,7 @@ if command -v nft >/dev/null; then
   "${C[@]}" -f -X PUT -d '{"firewall":"nftables"}' "$API/api/settings" >/dev/null
   nft list table inet cursus_wg0 | grep -q 'iifname "wg0" accept' || fail "nft table not loaded"
   nft list table inet cursus_wg0 | grep -q 'log prefix "dns" group 4718' || fail "nft journal rules not loaded"
+  nft list table inet cursus_wg0 | grep -q 'oifname "wg0" udp sport 53 log prefix "dnsr"' || fail "nft rule for DNS answers not loaded"
   "${C[@]}" -f -X PUT -d '{"firewall":"auto"}' "$API/api/settings" >/dev/null
   nft delete table inet cursus_wg0 2>/dev/null || true
 fi

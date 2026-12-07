@@ -11,8 +11,11 @@ pub const TOP: usize = 10;
 #[derive(Debug, Default, Serialize, PartialEq)]
 pub struct Summary {
     pub sessions: Sessions,
-    /// Sites by DNS queries and HTTPS connections (grouped by domain).
+    /// Sites (grouped by domain): the first ones by requests, by volume and
+    /// by active time, so that each ranking can be shown.
     pub sites: Vec<Site>,
+    /// Bytes per site were counted over this period.
+    pub volume: bool,
     /// Services by port (HTTPS, SSH, RDP...).
     pub services: Vec<Service>,
     /// Destinations (address and port) the client opened most connections to.
@@ -26,7 +29,7 @@ pub struct Summary {
 #[derive(Debug, Default, Serialize, PartialEq)]
 pub struct Sessions {
     pub count: u64,
-    /// Seconds connected (finished sessions).
+    /// Seconds connected (finished sessions; the API adds the one in progress).
     pub connected: u64,
     pub rx: u64,
     pub tx: u64,
@@ -35,11 +38,102 @@ pub struct Sessions {
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Site {
+    /// Domain, or the address of a destination without a known name.
     pub site: String,
+    /// DNS queries and HTTPS connections.
     pub hits: u64,
+    /// Bytes exchanged (both ways).
+    pub bytes: u64,
+    /// Minutes with real traffic (at least `ACTIVE_BYTES`).
+    pub active: u64,
+    /// Updates, push notifications, telemetry, certificate checks: what a
+    /// device does on its own, not what its user does.
+    pub background: bool,
     pub last: u64,
     /// A few host names seen under this domain.
     pub hosts: Vec<String>,
+}
+
+/// A minute counts as active for a site from this many bytes: keep-alives,
+/// push notifications and telemetry stay below.
+pub const ACTIVE_BYTES: u64 = 32 * 1024;
+
+/// Host names (and their subdomains) of background services.
+const BACKGROUND: &[&str] = &[
+    // Apple: updates, push, certificates, telemetry, checks
+    "push.apple.com",
+    "mesu.apple.com",
+    "swscan.apple.com",
+    "swdist.apple.com",
+    "swcdn.apple.com",
+    "updates.cdn-apple.com",
+    "gdmf.apple.com",
+    "xp.apple.com",
+    "gs.apple.com",
+    "captive.apple.com",
+    "time.apple.com",
+    "ocsp.apple.com",
+    "ocsp2.apple.com",
+    "valid.apple.com",
+    "crl.apple.com",
+    "metrics.apple.com",
+    "configuration.apple.com",
+    "iadsdk.apple.com",
+    "init.itunes.apple.com",
+    // Microsoft / Windows
+    "windowsupdate.com",
+    "update.microsoft.com",
+    "delivery.mp.microsoft.com",
+    "data.microsoft.com",
+    "telemetry.microsoft.com",
+    "msftconnecttest.com",
+    "msftncsi.com",
+    "wns.windows.com",
+    "notify.windows.com",
+    "smartscreen.microsoft.com",
+    "smartscreen-prod.microsoft.com",
+    // Google / Android
+    "update.googleapis.com",
+    "mtalk.google.com",
+    "connectivitycheck.gstatic.com",
+    "connectivitycheck.android.com",
+    "firebaselogging-pa.googleapis.com",
+    "app-measurement.com",
+    "crashlytics.com",
+    "google-analytics.com",
+    "pki.goog",
+    "android.clients.google.com",
+    // Firefox
+    "services.mozilla.com",
+    "telemetry.mozilla.org",
+    "aus5.mozilla.org",
+    "detectportal.firefox.com",
+    "content-signature-2.cdn.mozilla.net",
+    // Certificates (revocation checks)
+    "digicert.com",
+    "lencr.org",
+    "sectigo.com",
+    "globalsign.com",
+    "usertrust.com",
+    "identrust.com",
+    "comodoca.com",
+    "entrust.net",
+    // Telemetry and monitoring of applications
+    "datadoghq.com",
+    "sentry.io",
+    "newrelic.com",
+    "nr-data.net",
+    "segment.io",
+    "mixpanel.com",
+    "amplitude.com",
+    "bugsnag.com",
+];
+
+/// The host is a background service of the device (see `BACKGROUND`).
+pub fn background(host: &str) -> bool {
+    BACKGROUND
+        .iter()
+        .any(|b| host == *b || host.strip_suffix(b).is_some_and(|rest| rest.ends_with('.')))
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -125,6 +219,64 @@ fn ignored_host(host: &str) -> bool {
     host.ends_with(".arpa") || !host.contains('.') || host.ends_with(".local")
 }
 
+/// The site of a host name (or of an address without a name). Background
+/// services stay apart from the rest of their domain: the updates of
+/// apple.com are not a visit to apple.com.
+fn site_entry<'m>(
+    sites: &'m mut HashMap<(String, bool), Site>,
+    host: &str,
+    is_ip: bool,
+) -> &'m mut Site {
+    let (name, bg) = if is_ip {
+        (host.to_string(), false)
+    } else {
+        (site_of(host), background(host))
+    };
+    let site = sites.entry((name.clone(), bg)).or_insert_with(|| Site {
+        site: name,
+        hits: 0,
+        bytes: 0,
+        active: 0,
+        background: bg,
+        last: 0,
+        hosts: Vec::new(),
+    });
+    if !is_ip && site.hosts.len() < 5 && host != site.site && !site.hosts.iter().any(|h| h == host)
+    {
+        site.hosts.push(host.to_string());
+    }
+    site
+}
+
+/// The first sites of each ranking (requests, volume, active time), with and
+/// without the background services, most requested first: the page sorts
+/// them as asked.
+fn rankings(all: Vec<Site>) -> Vec<Site> {
+    type Rank = fn(&Site) -> (u64, u64);
+    let ranks: [Rank; 3] = [
+        |s| (s.hits, s.last),
+        |s| (s.bytes, s.last),
+        |s| (s.active, s.bytes),
+    ];
+    let mut keep = std::collections::HashSet::new();
+    for rank in ranks {
+        for skip_bg in [false, true] {
+            let mut v: Vec<&Site> = all
+                .iter()
+                .filter(|s| !(skip_bg && s.background) && rank(s).0 > 0)
+                .collect();
+            v.sort_by_key(|s| std::cmp::Reverse(rank(s)));
+            keep.extend(v.iter().take(TOP).map(|s| (s.site.clone(), s.background)));
+        }
+    }
+    let mut out: Vec<Site> = all
+        .into_iter()
+        .filter(|s| keep.contains(&(s.site.clone(), s.background)))
+        .collect();
+    out.sort_by_key(|s| std::cmp::Reverse((s.hits, s.bytes, s.last)));
+    out
+}
+
 fn top<T>(mut v: Vec<T>, key: impl Fn(&T) -> (u64, u64)) -> Vec<T> {
     v.sort_by_key(|a| std::cmp::Reverse(key(a)));
     v.truncate(TOP);
@@ -134,7 +286,9 @@ fn top<T>(mut v: Vec<T>, key: impl Fn(&T) -> (u64, u64)) -> Vec<T> {
 /// Sum up the VPN journal events of one client (any order).
 pub fn summarize<'a>(events: impl IntoIterator<Item = &'a Value>) -> Summary {
     let mut out = Summary::default();
-    let mut sites: HashMap<String, Site> = HashMap::new();
+    let mut sites: HashMap<(String, bool), Site> = HashMap::new();
+    // Bytes per site and per minute, for the active time.
+    let mut minutes: HashMap<(String, bool), HashMap<u64, u64>> = HashMap::new();
     let mut services: HashMap<(String, u16), u64> = HashMap::new();
     let mut dests: HashMap<(String, String, u16), u64> = HashMap::new();
     let mut endpoints: HashMap<String, (u64, u64)> = HashMap::new();
@@ -177,17 +331,27 @@ pub fn summarize<'a>(events: impl IntoIterator<Item = &'a Value>) -> Summary {
                 if kind == "tls" {
                     tls_names.insert(s("dst"), host.clone());
                 }
-                let site = sites.entry(site_of(&host)).or_insert_with(|| Site {
-                    site: site_of(&host),
-                    hits: 0,
-                    last: 0,
-                    hosts: Vec::new(),
-                });
+                let site = site_entry(&mut sites, &host, false);
                 site.hits += n;
                 site.last = site.last.max(t);
-                if site.hosts.len() < 5 && !site.hosts.contains(&host) && host != site.site {
-                    site.hosts.push(host);
+            }
+            "usage" => {
+                // Bytes exchanged with a destination during one minute.
+                let bytes = e["rx"].as_u64().unwrap_or(0) + e["tx"].as_u64().unwrap_or(0);
+                out.volume = true;
+                let (host, is_ip) = match e["name"].as_str() {
+                    Some(n) if !ignored_host(n) => (n.to_string(), false),
+                    Some(_) => continue,
+                    None => (s("dst"), true),
+                };
+                if host.is_empty() {
+                    continue;
                 }
+                let site = site_entry(&mut sites, &host, is_ip);
+                site.bytes += bytes;
+                site.last = site.last.max(t);
+                let key = (site.site.clone(), site.background);
+                *minutes.entry(key).or_default().entry(t / 60).or_default() += bytes;
             }
             "flow" => {
                 let proto = s("proto");
@@ -198,7 +362,12 @@ pub fn summarize<'a>(events: impl IntoIterator<Item = &'a Value>) -> Summary {
             _ => {}
         }
     }
-    out.sites = top(sites.into_values().collect(), |s| (s.hits, s.last));
+    for (key, per_minute) in minutes {
+        if let Some(site) = sites.get_mut(&key) {
+            site.active = per_minute.values().filter(|b| **b >= ACTIVE_BYTES).count() as u64;
+        }
+    }
+    out.sites = rankings(sites.into_values().collect());
     out.services = top(
         services
             .into_iter()
@@ -278,6 +447,51 @@ mod tests {
             endpoint_ip("[2001:db8::1]:5").as_deref(),
             Some("2001:db8::1")
         );
+    }
+
+    #[test]
+    fn volume_and_active_time_rank_what_is_really_used() {
+        let m = 60;
+        let mut ev = vec![
+            // An update service asked all the time, pushing a large download.
+            json!({"t": 10, "kind": "dns", "name": "mesu.apple.com A", "count": 500}),
+            json!({"t": 11, "kind": "usage", "name": "updates.cdn-apple.com", "rx": 1000, "tx": 3_000_000_000u64}),
+            // A telemetry host: many requests, a few bytes.
+            json!({"t": 12, "kind": "dns", "name": "browser-intake.datadoghq.com A", "count": 300}),
+            // An address without a name.
+            json!({"t": 13, "kind": "usage", "dst": "198.51.100.1", "rx": 10, "tx": 20}),
+            // The visit to apple.com itself is not a background service.
+            json!({"t": 14, "kind": "tls", "name": "www.apple.com", "dst": "17.0.0.1", "port": 443}),
+        ];
+        // Video watched 30 minutes; a chat open 40 minutes but light.
+        for i in 0..30 {
+            ev.push(json!({"t": 1000 + i * m, "kind": "usage", "name": "rr1.video.example", "rx": 5000, "tx": 20_000_000}));
+        }
+        for i in 0..40 {
+            ev.push(json!({"t": 1000 + i * m, "kind": "usage", "name": "chat.example", "rx": 2000, "tx": 1000}));
+        }
+        ev.push(json!({"t": 5000, "kind": "dns", "name": "chat.example A", "count": 40}));
+        let s = summarize(ev.iter());
+        assert!(s.volume);
+        let get = |name: &str, bg: bool| {
+            s.sites
+                .iter()
+                .find(|x| x.site == name && x.background == bg)
+                .unwrap()
+        };
+        let video = get("video.example", false);
+        assert_eq!((video.active, video.bytes), (30, 30 * 20_005_000));
+        let chat = get("chat.example", false);
+        assert_eq!(chat.active, 0, "light traffic is not active time");
+        assert_eq!(chat.hits, 40);
+        let updates = get("cdn-apple.com", true);
+        assert_eq!(updates.active, 1);
+        assert_eq!(get("apple.com", true).hits, 500);
+        assert_eq!(get("apple.com", false).hosts, ["www.apple.com"]);
+        assert!(get("datadoghq.com", true).background);
+        assert_eq!(get("198.51.100.1", false).bytes, 30);
+        assert!(background("push.apple.com") && background("x.push.apple.com"));
+        assert!(!background("www.apple.com") && !background("notpush.apple.com"));
     }
 
     #[test]

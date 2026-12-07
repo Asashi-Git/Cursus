@@ -258,6 +258,10 @@ pub(super) async fn journal_keeper(app: Shared) {
         }
         if !app.apply_enabled || !st.vpn_log.enabled {
             prev.clear();
+            app.vpn_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             watching = false;
             continue;
         }
@@ -326,6 +330,11 @@ pub(super) async fn journal_keeper(app: Shared) {
                 next.insert(p.public_key.clone(), live);
             }
         }
+        *app.vpn_sessions.lock().unwrap_or_else(|p| p.into_inner()) = next
+            .iter()
+            .filter(|(_, l)| l.online)
+            .map(|(k, l)| (k.clone(), (l.since, l.rx0, l.tx0)))
+            .collect();
         prev = next;
         watching = true;
         if let Err(e) = tokio::task::block_in_place(|| app.journal.write(Kind::Vpn, &events)) {
@@ -368,6 +377,10 @@ pub(super) fn start_capture(app: Shared) {
     }
 }
 
+/// Seconds between two listings of the connection counters.
+#[cfg(target_os = "linux")]
+const LIST_EVERY: u64 = 20;
+
 #[cfg(target_os = "linux")]
 fn capture_loop(app: Shared) {
     use capture::socket::NflogSocket;
@@ -394,11 +407,24 @@ fn capture_loop(app: Shared) {
         };
         set_error(app, None);
         tracing::info!("VPN journal: reading the packet copies");
+        // Bytes per connection: optional, the rest of the journal works without.
+        if let Err(e) = capture::socket::enable_conntrack_accounting() {
+            tracing::warn!("VPN journal: cannot turn on the connection byte counters: {e}");
+        }
+        let mut ct = match capture::socket::ConntrackSocket::open() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!("VPN journal: no volume per site: {e:#}");
+                None
+            }
+        };
+        let mut ct_buf = vec![0u8; 1 << 16];
         let mut agg = capture::Aggregator::default();
         let mut map = owners(&app.state.blocking_lock());
         let mut last = state::now();
+        let mut last_list = 0;
         loop {
-            let n = match sock.recv(&mut buf) {
+            let n = match sock.recv(&mut buf, 0) {
                 Ok(n) => n,
                 Err(e) => {
                     tracing::warn!("VPN journal: {e:#}");
@@ -411,6 +437,27 @@ fn capture_loop(app: Shared) {
                 if let capture::Message::Packet { prefix, payload } = m {
                     agg.packet(prefix, payload, now, |ip| map.get(&ip).cloned());
                 }
+            }
+            let failed = ct.as_mut().and_then(|sock| {
+                let mut read = || -> anyhow::Result<()> {
+                    for e in sock.ended(&mut ct_buf)? {
+                        agg.connection(&e, now, |ip| map.get(&ip).cloned());
+                    }
+                    if now >= last_list + LIST_EVERY {
+                        last_list = now;
+                        let all = sock.list(&mut ct_buf)?;
+                        for e in &all {
+                            agg.connection(e, now, |ip| map.get(&ip).cloned());
+                        }
+                        agg.listed(&all.iter().map(|e| e.id).collect());
+                    }
+                    Ok(())
+                };
+                read().err()
+            });
+            if let Some(e) = failed {
+                tracing::warn!("VPN journal: no volume per site: {e:#}");
+                ct = None;
             }
             if now >= last + 5 {
                 last = now;
@@ -546,6 +593,24 @@ pub(super) async fn peer_activity(
             }
         })
     });
+    let mut summary = crate::activity::summarize(events.iter());
+    // The session in progress: written to the journal only when it ends.
+    let live = app
+        .vpn_sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&peer.public_key)
+        .copied();
+    let mut online = false;
+    if let Some((since, rx0, tx0)) = live {
+        let stats = tokio::task::block_in_place(|| system::peer_stats(&app.sys, &iface));
+        if let Some(s) = stats.get(&peer.public_key) {
+            online = true;
+            summary.sessions.connected += now.saturating_sub(since.max(from));
+            summary.sessions.rx += s.rx_bytes.saturating_sub(rx0);
+            summary.sessions.tx += s.tx_bytes.saturating_sub(tx0);
+        }
+    }
     Ok(Json(json!({
         "client": client,
         "iface": iface,
@@ -553,7 +618,8 @@ pub(super) async fn peer_activity(
         "from": from,
         "to": now,
         "since": st.vpn_log.changed_at,
-        "summary": crate::activity::summarize(events.iter()),
+        "online": online,
+        "summary": summary,
     })))
 }
 

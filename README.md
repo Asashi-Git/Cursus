@@ -189,19 +189,36 @@ It records:
 - each connection a client opens: destination, port, protocol;
 - DNS queries in clear (UDP port 53) that cross the server, with the name asked: whatever the
   resolver of the client, as long as the query goes through the tunnel;
-- the name of HTTPS sites, read from the start of each TLS connection.
+- the name of HTTPS sites, read from the start of each TLS connection;
+- the bytes exchanged with each destination, per minute, named from the DNS answers the client
+  received and from the HTTPS site names (a destination without a known name keeps its address).
 
 The firewall copies these packets to Cursus (NFLOG, group 4718); they are only read, never
-changed. The same event within one minute is written once with a count. Encrypted DNS (DNS over
-HTTPS or TLS), the site names of QUIC connections (HTTP/3) and the content or address of pages
-stay out of reach. In high availability the setting follows the primary; each server keeps the
-journal of the traffic it carried.
+changed. The bytes come from the counters the kernel keeps for each connection: Cursus turns them
+on (`net.netfilter.nf_conntrack_acct = 1`) and reads them over netlink, without copying more
+packets. The same event within one minute is written once with a count. Encrypted DNS (DNS over
+HTTPS or TLS) hides names, and the content or address of pages stays out of reach. In high
+availability the setting follows the primary; each server keeps the journal of the traffic it
+carried.
 
 While this journal is on, clicking a client in the **Clients** page (administrators) shows its
-activity over 24 hours, 7 or 30 days: the top 10 sites visited (DNS queries and HTTPS connections,
-grouped by domain), the services used (HTTPS, DNS, RDP, SSH...), the top 10 destinations, the
-public IPs it connected from, its sessions (count, time connected, volume) and the connections
-opened per day. Each consultation is recorded in the web actions.
+activity over 24 hours, 7 or 30 days: the top 10 sites visited, the services used (HTTPS, DNS,
+RDP, SSH...), the top 10 destinations, the public IPs it connected from, its sessions (count, time
+connected, volume, the session in progress included) and the connections opened per day. Each
+consultation is recorded in the web actions.
+
+The sites (grouped by domain) can be ranked three ways:
+
+- **Active time**: the minutes with at least 32 KB exchanged with the site. Keep-alives, push
+  notifications and telemetry stay below, so this is the closest to what the user really used.
+- **Volume**: the bytes exchanged.
+- **Requests**: DNS queries and HTTPS connections. A background service asks often and ranks high
+  here even when it does little.
+
+Background services (system updates, push notifications, telemetry, certificate checks, for
+Apple, Microsoft, Google, Firefox and common monitoring services) are marked and hidden by default;
+they stay apart from the rest of their domain, so the updates of apple.com are not counted as a
+visit to apple.com.
 
 This journal holds personal data. Before turning it on, inform the users of the VPN, record the
 purpose (network security) and the retention time in your record of processing activities and, in a

@@ -59,6 +59,9 @@ pub struct App {
     pub journal: crate::logs::Journal,
     /// Why the packet copies of the VPN journal cannot be read.
     pub capture_error: std::sync::Mutex<Option<String>>,
+    /// Sessions in progress (VPN journal on): public key → start and the
+    /// byte counters (received, sent) at that time.
+    pub vpn_sessions: std::sync::Mutex<std::collections::HashMap<String, (u64, u64, u64)>>,
 }
 
 type Shared = Arc<App>;
@@ -3436,6 +3439,7 @@ pub async fn serve(state_path: PathBuf, opts: ServeOptions) -> Result<()> {
         update_error: std::sync::Mutex::new(None),
         journal: crate::logs::Journal::new(journal_dir),
         capture_error: std::sync::Mutex::new(None),
+        vpn_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
     if update::checks_enabled() {
         tokio::spawn(update_checker(app.clone()));
